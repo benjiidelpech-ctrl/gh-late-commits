@@ -576,11 +576,11 @@ new_case base_deleted_is_named
 BASE=stack/parent node 110 feat/s oid110 tip110; mkprs
 cmpfx o/r "$(sha oid110)" "$(sha tip110)" ahead 1 "$(cm L1 2026-12-10T12:30:00Z 'late')"
 fxerr repos/o/r/branches/stack/parent "gh: Branch not found (HTTP 404)"; run
-t_rc 0; t_first "NONE FOUND in the 1 merged PRs checked (1 not examined: base branch deleted, see below)"
+t_rc 2; t_first "UNREADABLE: 1 merged PR not examined: its base branch no longer exists (see below)"
 t_has "set aside (not reported)"; t_has "1 branch not examined because its base branch no longer exists: feat/s (PR #110, base stack/parent)"
 t_log_has "GET repos/o/r/branches/stack/parent"
 ARGS=(-R o/r --json); run
-t_json '.verdict == "NONE_FOUND" and .set_aside.base_deleted == 1 and .set_aside_named.base_deleted[0].branch == "feat/s" and .set_aside_named.base_deleted[0].pr == 110' "--json names the PR whose base is gone"
+t_json '.verdict == "UNREADABLE" and .set_aside.base_deleted == 1 and .set_aside_named.base_deleted[0].branch == "feat/s" and .set_aside_named.base_deleted[0].pr == 110' "--json names the PR whose base is gone"
 new_case base_deleted_next_to_a_finding
 scenario_basic; BASE=stack/parent node 111 feat/t oid111 tip111; mkprs
 cmpfx o/r "$(sha oid111)" "$(sha tip111)" ahead 1 "$(cm L2 2026-12-10T12:30:00Z 'late 2')"
@@ -645,7 +645,108 @@ scenario_basic; fxerr "repos/o/r/compare/$(sha oid10)...$(sha tip10)" "gh: Too m
 t_rc 2; t_has "HTTP 429"; t_hasnt "rate limit: the request budget ran out"
 
 new_case version
-OUT=$(env FAKE_GH_DIR="$D" "$TOOL" --version 2>&1); RC=$?; t_rc 0; t_first "gh-late-commits 0.1.1"
+OUT=$(env FAKE_GH_DIR="$D" "$TOOL" --version 2>&1); RC=$?; t_rc 0; t_first "gh-late-commits 0.1.2"
+
+# ===================================== 0.1.2: a pasted GitHub address for -R =====
+# Same output as -R o/r; a value that is not an owner and a repository name is refused
+# (exit 64, nothing sent to the API).
+new_case address_reference
+scenario_basic; ARGS=(-R o/r); run; REF_OUT="$OUT"; REF_RC="$RC"
+t_rc 1
+addr_ok() { # addr_ok VALUE
+  ARGS=(-R "$1"); run
+  if [ "$OUT" = "$REF_OUT" ] && [ "$RC" = "$REF_RC" ]; then ok "-R accepted as o/r: $(printf '%q' "$1")"; else bad "-R $(printf '%q' "$1") differs from -R o/r (rc $RC)" "$OUT"; fi
+}
+addr_bad() { # addr_bad VALUE: refused with 64, a clear message, not a single request
+  ARGS=(-R "$1"); run
+  if [ "$RC" = 64 ] && printf '%s\n' "$OUT" | grep -qE 'repository must be|is not supported' && [ ! -s "$LOG" ]; then ok "-R refused before any request: $(printf '%q' "$1")"; else bad "-R $(printf '%q' "$1"): want rc 64, message, no request; got rc $RC, log $(wc -c <"$LOG") bytes" "$OUT"; fi
+}
+new_case address_forms
+scenario_basic; REF_OUT=$(env FAKE_GH_DIR="$D" FAKE_GH_LOG="$D/log" "$TOOL" -R o/r 2>&1)
+for a in o/r https://github.com/o/r https://github.com/o/r.git https://github.com/o/r/ https://github.com/o/r/actions \
+  https://github.com/o/r/pulls 'https://github.com/o/r?tab=x' 'https://github.com/o/r#readme' 'https://github.com/o/r.git?x=1#y' \
+  https://www.github.com/o/r github.com/o/r HTTPS://GitHub.com/o/r http://github.com/o/r git@github.com:o/r git@github.com:o/r.git \
+  'github.com/o/r?tab=x'; do addr_ok "$a"; done
+new_case address_underscore_owner
+node 10 feat/x oid10 tip10; mkprs
+for a in mona-cat_octo/r https://github.com/mona-cat_octo/r git@github.com:mona-cat_octo/r.git; do
+  ARGS=(-R "$a"); run
+  if printf '%s\n' "$OUT" | grep -qF 'repository   mona-cat_octo/r'; then ok "owner with an underscore accepted: $a"; else bad "owner with an underscore refused: $a (rc $RC)" "$OUT"; fi
+done
+new_case address_refused
+scenario_basic
+addr_bad $'o/r\nx'
+addr_bad $'o/r\n'
+addr_bad $'o\n/r'
+addr_bad $'o/r\ty'
+CASE=address_refused; ARGS=(-R $'o/r\nx'); run; if [ "$(printf "%s\n" "$OUT" | wc -l)" -eq 1 ]; then ok "the refusal message stays on one line"; else bad "the refusal message spans several lines" "$OUT"; fi
+addr_bad $'o/r\x1b[31m'
+addr_bad $'https://github.com/o/r\nx'
+addr_bad $'git@github.com:o/r\nx'
+addr_bad $'o/r\rx'
+addr_bad $'o/r\x7f'
+addr_bad 'o/..'
+addr_bad 'https://github.com/o/..'
+addr_bad 'https://github.com/o/../x'
+addr_bad 'o/.'
+addr_bad 'o/r/extra'
+addr_bad 'o/'
+addr_bad '/r'
+addr_bad 'o'
+addr_bad 'o/r name'
+addr_bad 'https://gitlab.com/o/r'
+addr_bad 'https://github.com.evil.example/o/r'
+addr_bad 'https://user:pw@github.com/o/r'
+addr_bad 'https://github.com:8443/o/r'
+addr_bad 'git@gitlab.com:o/r'
+addr_bad 'x@github.com:o/r'
+addr_bad 'git@github.com:o/r/extra'
+addr_bad 'git@github.com:o'
+addr_bad 'ssh://git@github.com/o/r'
+addr_bad 'ftp://github.com/o/r'
+addr_bad 'github.com/o'
+addr_bad 'https://github.com/'
+addr_bad 'https://github.com/o'
+addr_bad 'example.org/o/r'
+addr_bad 'o/r%20x'
+new_case address_other_host
+scenario_basic; LOG="$D/log"; : >"$LOG"
+OUT=$(GH_HOST=ghe.example.com env FAKE_GH_DIR="$D" FAKE_GH_LOG="$LOG" "$TOOL" -R https://github.com/o/r 2>&1); RC=$?
+if [ "$RC" = 64 ] && printf '%s\n' "$OUT" | grep -q 'GH_HOST' && [ ! -s "$LOG" ]; then ok "a github.com address with GH_HOST set to another host is refused, no request"; else bad "github.com address with another GH_HOST: rc $RC" "$OUT"; fi
+
+# ===================================== 0.1.2: the small defects of 0.1.1 =====
+new_case base_deleted_alone_is_not_clean
+BASE=stack/parent node 110 feat/s oid110 tip110; mkprs
+cmpfx o/r "$(sha oid110)" "$(sha tip110)" ahead 1 "$(cm L1 2026-12-10T12:30:00Z 'late')"
+fxerr repos/o/r/branches/stack/parent "gh: Branch not found (HTTP 404)"; run
+t_rc 2; t_first "UNREADABLE: 1 merged PR not examined: its base branch no longer exists (see below)"
+t_has "1 branch not examined because its base branch no longer exists: feat/s (PR #110, base stack/parent)"
+ARGS=(-R o/r --json); run
+t_json '.verdict == "UNREADABLE" and .exit_code == 2 and .set_aside.base_deleted == 1' "--json says UNREADABLE for a base that is gone"
+new_case base_404_other_cause_is_not_a_deleted_base
+scenario_basic
+fxerr "repos/o/r/compare/main...$(sha tip10)" "gh: Not Found (HTTP 404)"; fxerr repos/o/r/branches/main "gh: Not Found (HTTP 404)"; run
+t_rc 2; t_first "UNREADABLE: 1 candidate(s) could not be checked"; t_hasnt "no longer exists"
+new_case verify_reads_the_fork
+HREPO=someone/fork CROSS=true node 41 fix/it oid41 tip41; mkprs
+cmpfx someone/fork "$(sha oid41)" "$(sha tip41)" ahead 1 "$(cm L1 2026-12-10T12:30:00Z 'late on fork')"
+cmpfx o/r main "$(sha tip41)" ahead 1 "$(cm L1 2026-12-10T12:30:00Z 'late on fork')"
+commitfx someone/fork "$(sha L1)" a.txt
+blobs someone/fork "$(sha tip41)" '{"a.txt":"n"}'; blobs o/r refs/heads/main '{"a.txt":"o"}'; run
+t_has "repos/someone/fork/compare/$(sha oid41)...$(sha tip41)"
+t_has "repos/o/r/compare/main...$(sha tip41)"
+vlines=$(printf '%s\n' "$OUT" | sed -n 's/^    \(gh api .*\)$/\1/p'); nv=0
+while IFS= read -r vl; do
+  nv=$((nv + 1))
+  vout=$(PATH="$ROOT/test/bin:$PATH" FAKE_GH_DIR="$D" FAKE_GH_LOG="$D/log2" bash -c "$vl" 2>&1)
+  if printf '%s\n' "$vout" | grep -qF "late on fork"; then ok "verify command $nv of a fork PR returns the late commit"; else bad "verify command $nv of a fork PR failed" "$vout"; fi
+done <<<"$vlines"
+new_case singular_pr_wording
+HREPO=someone/fork CROSS=true DEFB=master BASE=master node 12345 master oidf tipf; mkprs; run
+t_hasnt "1 PRs"; t_has "1 PR whose head branch is the default branch"
+new_case singular_unchanged_wording
+node 1 gone/a oid1 gone; mkprs; run
+t_hasnt "1 merged PRs whose"; t_has "1 merged PR whose branch is deleted"
 
 # ======================================================= read-only on the whole run ===
 new_case readonly_everywhere

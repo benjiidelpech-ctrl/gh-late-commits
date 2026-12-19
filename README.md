@@ -25,9 +25,15 @@ Requires only the `gh` CLI, authenticated, with read access to the repository, a
 gh late-commits [-R owner/repo] [--limit N] [--json] [--version] [--help]
 ```
 
-- `-R owner/repo`, `--repo owner/repo`: the repository to examine. Without it, the repository of the
-  current directory is used (read with `gh repo view`), and the tool stops with exit 64 if there is
-  none.
+- `-R owner/repo`, `--repo owner/repo`: the repository to examine. You can paste an address instead:
+  `https://github.com/owner/repo` (also `http://`, `www.github.com`, `github.com/owner/repo`), with
+  or without `.git`, a trailing slash or a tail such as `/pulls`, `?tab=x` or `#readme`, and the SSH
+  form `git@github.com:owner/repo[.git]`. The output is the same as with `-R owner/repo`. Only
+  github.com is read: any other host, user, port or credentials in the address is refused, and so is
+  a value with a control character (a newline included) or anything that is not an owner and a
+  repository name. A refused value gives exit 64 before any request is made. If `GH_HOST` points to
+  another host, a github.com address is refused. Without `-R`, the repository of the current
+  directory is used (read with `gh repo view`), and the tool stops with exit 64 if there is none.
 - `--limit N`: how many merged pull requests to examine, most recently updated first (default 100,
   at most 2000). The bound is always printed, for example `checked 100 of 4312 merged PRs`.
 - `--json`: one JSON object with the same information. A value that could not be read is `null`
@@ -112,9 +118,10 @@ content differs.
   to conclude when a commit touches 300 files or more, or a file name contains a control character.
 - A pull request whose base branch no longer exists (typical of stacked pull requests) cannot be
   compared with its base. The tool checks that the base branch is really gone (and not another
-  404), then does not examine that pull request: it is named under `set aside` and counted in the
-  verdict line (`NONE FOUND in the N merged PRs checked (K not examined: base branch deleted, see
-  below)`). It does not guess another base.
+  404), then does not examine that pull request: it is named under `set aside`. If nothing else is
+  found, the verdict is `UNREADABLE` (exit 2, `K merged PRs not examined: their base branch no longer
+  exists`), because those pull requests were not checked; if late commits are found elsewhere, the
+  verdict stays `LATE COMMITS` (exit 1). It does not guess another base.
 - Commits that are only on a fork's branch are read through the fork; if the fork is private or
   deleted the branch is reported as not verified.
 
@@ -124,7 +131,7 @@ content differs.
 |---|---|
 | 0 | nothing found |
 | 1 | late commits found, and everything could be read |
-| 2 | unreadable or incomplete: an API error, a rate limit, or a truncated list. Branches already found are still printed |
+| 2 | unreadable or incomplete: an API error, a rate limit, a truncated list, or a pull request not examined because its base branch is gone (when nothing was found elsewhere). Branches already found are still printed |
 | 64 | invalid usage |
 
 An API error never gives 0 or 1.

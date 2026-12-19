@@ -8,7 +8,7 @@
 set -Eeuo pipefail
 trap 'st=$?; echo "gh-late-commits: unexpected failure (exit $st) at line $LINENO: $BASH_COMMAND" >&2; exit 2' ERR
 
-VERSION="0.1.1"
+VERSION="0.1.2"
 NAME="gh-late-commits"
 RESERVE=5            # REST requests always left unspent on the rate limit
 MAX_LATE=20          # late commits per branch whose file lists are read
@@ -24,7 +24,10 @@ branches that received commits AFTER the merge: commits that are in no pull requ
 not on the base branch. Read-only.
 
 Options:
-  -R, --repo owner/repo   repository (default: current directory's repository)
+  -R, --repo owner/repo   repository (default: current directory's repository).
+                          A GitHub address is accepted too: https://github.com/owner/repo
+                          (.git, trailing slash, /pulls, ?..., #... are ignored) or
+                          git@github.com:owner/repo. Other hosts are refused.
       --limit N           merged pull requests to examine, most recently updated
                           first (default 100, at most 2000)
       --json              machine-readable output
@@ -46,6 +49,7 @@ usage_err() {
 }
 
 repo=""
+repo_given=0
 limit=100
 json=0
 
@@ -56,8 +60,8 @@ while [ $# -gt 0 ]; do
     --json) json=1 ;;
     -R | --repo)
       [ $# -ge 2 ] || usage_err "$1 needs a value"
-      repo="$2"; shift ;;
-    --repo=*) repo="${1#--repo=}" ;;
+      repo="$2"; repo_given=1; shift ;;
+    --repo=*) repo="${1#--repo=}"; repo_given=1 ;;
     --limit)
       [ $# -ge 2 ] || usage_err "--limit needs a value"
       limit="$2"; shift ;;
@@ -86,18 +90,69 @@ trap 'rm -rf "$tmp"' EXIT
 SAN='def san: if type=="string" then gsub("[\u0001-\u001f\u007f-\u009f\u2028\u2029\u202a-\u202e\u2066-\u2069]"; "?") else . end;'
 clean() { jq -Rr "$SAN"' san' | head -c 300; }
 
-if [ -z "$repo" ]; then
+# A repository (-R) or a pasted repository address is read by one function. Accepted:
+# owner/repo, [www.]github.com/owner/repo, and the same with https:// or http:// in front, with
+# ".git", a trailing slash or a tail (/pulls, ?..., #...). Only github.com is read (this tool
+# never reads another host, and never reads github.com in its place): another host, a port or
+# credentials in the address are refused. The pieces are checked: an owner, a repository name,
+# nothing else. Sets u_owner, u_name and u_tail (the path after the repository name).
+parse_repo_spec() { # $1 = text, $2 = "ssh" for -R (the git@github.com:owner/repo form is accepted)
+  local s="$1" host="" first lower ssh
+  u_tail=""; ssh=0
+  # a control character (a newline included) is refused before anything is split: `read` would
+  # keep only the first line and drop the rest without a word
+  case "$s" in *[[:cntrl:]]*) usage_err "repository must be owner/repo (or an https://github.com/owner/repo address), got a value with a control character: $(printf '%s' "$s" | tr '[:cntrl:]' '?' | head -c 300)" ;; esac
+  s="${s%%[?#]*}"
+  lower=$(printf '%s' "$s" | tr 'A-Z' 'a-z')
+  case "$s" in
+    git@github.com:*)
+      # the SSH form of the "Code" button, for -R only: exactly git@github.com:owner/repo[.git]
+      [ "${2:-}" = ssh ] || usage_err "host git@github.com is only accepted with -R: $(printf '%s' "$1" | clean)"
+      s="${s#git@github.com:}"; host="github.com"; ssh=1 ;;
+  esac
+  case "$lower" in
+    git@github.com:*) ;;
+    http://* | https://*)
+      s="${s#*://}"; host="${s%%/*}"
+      case "$s" in */*) s="${s#*/}" ;; *) s="" ;; esac ;;
+    *)
+      first="${s%%/*}"
+      case "$first" in
+        *.* | *:* | *@*)
+          host="$first"
+          case "$s" in */*) s="${s#*/}" ;; *) s="" ;; esac ;;
+      esac ;;
+  esac
+  if [ -n "$host" ]; then
+    case "$(printf '%s' "$host" | tr 'A-Z' 'a-z')" in
+      github.com | www.github.com) ;;
+      *) usage_err "host $host is not supported, only github.com is read: $(printf '%s' "$1" | clean)" ;;
+    esac
+    case "${GH_HOST:-github.com}" in
+      github.com) ;;
+      *) usage_err "GH_HOST is $GH_HOST, but the address is on github.com: unset GH_HOST" ;;
+    esac
+  fi
+  IFS=/ read -r u_owner u_name u_tail <<EOF
+$s
+EOF
+  u_name="${u_name%.git}"
+  case "$u_owner" in '' | *[!A-Za-z0-9_-]*) usage_err "repository must be owner/repo (or an https://github.com/owner/repo address), got: $(printf '%s' "$1" | clean)" ;; esac
+  case "$u_name" in '' | . | .. | *[!A-Za-z0-9._-]*) usage_err "repository must be owner/repo (or an https://github.com/owner/repo address), got: $(printf '%s' "$1" | clean)" ;; esac
+  if { [ -z "$host" ] || [ "$ssh" = 1 ]; } && [ -n "$u_tail" ]; then
+    usage_err "repository must be owner/repo (or an https://github.com/owner/repo address), got: $(printf '%s' "$1" | clean)"
+  fi
+}
+
+if [ "$repo_given" = 0 ]; then
   errf="$tmp/err"
   repo=$(gh repo view --json nameWithOwner --jq .nameWithOwner 2>"$errf") ||
     usage_err "cannot determine the repository ($(head -1 "$errf" | clean)); use -R owner/repo"
 fi
-case "$repo" in
-  */*/* | */ | /* | *[!A-Za-z0-9._/-]*) usage_err "repository must be owner/repo, got: $(printf '%s' "$repo" | clean)" ;;
-  */*) ;;
-  *) usage_err "repository must be owner/repo, got: $repo" ;;
-esac
-owner="${repo%%/*}"
-rname="${repo#*/}"
+if [ "$repo_given" = 1 ]; then parse_repo_spec "$repo" ssh; else parse_repo_spec "$repo"; fi
+repo="$u_owner/$u_name"
+owner="$u_owner"
+rname="$u_name"
 
 # --------------------------------------------------------------- API helpers ---
 rest_calls=0
@@ -198,6 +253,7 @@ def dur($s):
        elif $a >= 3600 then "\($a / 3600 | floor)h\(($a % 3600) / 60 | floor)m\($a % 60)s"
        elif $a >= 60 then "\($a / 60 | floor)m\($a % 60)s"
        else "\($a)s" end);
+def prs($n; $one; $many): "\($n) " + (if $n == 1 then $one else $many end);
 def branches($n): "\($n) branch" + (if $n == 1 then "" else "es" end);
 def lbl: "\(.branch) (PR #\(.pr))";
 def more($l; $max): if ($l | length) > $max then ($l[:$max] | join(", ")) + " (+\(($l | length) - $max) more)" else ($l | join(", ")) end;
@@ -223,15 +279,15 @@ def more($l; $max): if ($l | length) > $max then ($l[:$max] | join(", ")) + " (+
 | def nm($k): if ($named[$k] | length) > 0 then ": " + more($named[$k] | map(lbl); 5) else "" end;
   .
 | (($listing_error != "") or ($unver | length) > 0 or $q == 1) as $incomplete
-| (if $incomplete then 2 elif ($flagged | length) > 0 then 1 else 0 end) as $rc
+| (if $incomplete then 2 elif ($flagged | length) > 0 then 1 elif $bdel > 0 then 2 else 0 end) as $rc
 | (if $incomplete then
      "UNREADABLE: "
      + (if $listing_error != "" then $listing_error
         else "\($unver | length) candidate(s) could not be checked" end)
      + (if ($flagged | length) > 0 then " (late commits already found on \(branches($flagged | length)); see below)" else "" end)
    elif ($flagged | length) > 0 then "LATE COMMITS: \(branches($flagged | length))"
-   else "NONE FOUND in the \($checked) merged PRs checked"
-        + (if $bdel > 0 then " (\($bdel) not examined: base branch deleted, see below)" else "" end) end) as $verdict
+   elif $bdel > 0 then "UNREADABLE: \($bdel) merged PR\(if $bdel == 1 then "" else "s" end) not examined: \(if $bdel == 1 then "its" else "their" end) base branch no longer exists (see below)"
+   else "NONE FOUND in the \($checked) merged PRs checked" end) as $verdict
 | (
     ($flagged | map(
       . as $f
@@ -250,9 +306,9 @@ def more($l; $max): if ($l | length) > $max then ($l[:$max] | join(", ")) + " (+
     ) | join(""))
   ) as $found_text
 | ([
-    (if ($c.unchanged // 0) > 0 then "\($c.unchanged) merged PRs whose branch is deleted or still at the merged head" else empty end),
-    (if ($c.superseded // 0) > 0 then "\($c.superseded) PRs whose branch also carries a more recent merged PR (only the latest is examined)" else empty end),
-    (if ($c.default_branch // 0) > 0 then "\($c.default_branch) PRs whose head branch is the default branch of its repository (e.g. the main branch of a fork)" + nm("default_branch") else empty end),
+    (if ($c.unchanged // 0) > 0 then prs($c.unchanged; "merged PR whose branch is deleted or still at the merged head"; "merged PRs whose branch is deleted or still at the merged head") else empty end),
+    (if ($c.superseded // 0) > 0 then prs($c.superseded; "PR whose branch also carries a more recent merged PR (only the latest is examined)"; "PRs whose branch also carries a more recent merged PR (only the latest is examined)") else empty end),
+    (if ($c.default_branch // 0) > 0 then prs($c.default_branch; "PR whose head branch is the default branch of its repository (e.g. the main branch of a fork)"; "PRs whose head branch is the default branch of its repository (e.g. the main branch of a fork)") + nm("default_branch") else empty end),
     (if ($c.open_pr // 0) > 0 then "\(branches($c.open_pr)) with an open pull request (new commits are expected there)" + nm("open_pr") else empty end),
     (if $already > 0 then "\(branches($already)) with commits not on base whose file content is already on base" + nm("already_on_base") else empty end),
     (if $nolate > 0 then "\(branches($nolate)) moved after the merge with no commit that is both new and not on base (merge commits only, or already on base)" + nm("no_new_commit_not_on_base") else empty end),
