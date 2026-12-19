@@ -10,6 +10,7 @@
 #   gql/blobs.err                                    makes every blob query fail
 #   gql/blobs.raw.json                               served as is
 #   repo                                             what "gh repo view" answers
+# A REST call with --jq FILTER is answered through jq -r FILTER (the commands the tool prints are run).
 # Every request is appended to $FAKE_GH_LOG ("GET path" or "GRAPHQL kind ..."); anything
 # that could write is refused and logged as "REFUSED ...".
 set -u
@@ -68,6 +69,11 @@ case "${1:-}" in
         *) echo "fake gh: unsupported query" >&2; exit 1 ;;
       esac
     fi
+    jqf=""; prev=""
+    for a in "$@"; do
+      [ "$prev" = --jq ] && jqf=$a
+      prev=$a
+    done
     for a in "$@"; do
       case "$a" in
         -X | --method | --method=* | -f | -F | --field | --raw-field | --input)
@@ -85,7 +91,10 @@ case "${1:-}" in
     base=${path//\//__}
     for f in "$d/api/$base.p$page" "$d/api/$base"; do
       if [ -f "$f.err" ]; then cat "$f.err" >&2; exit 1; fi
-      if [ -f "$f.json" ]; then cat "$f.json"; exit 0; fi
+      if [ -f "$f.json" ]; then
+        if [ -n "$jqf" ]; then jq -r "$jqf" "$f.json"; exit $?; fi
+        cat "$f.json"; exit 0
+      fi
     done
     echo "gh: Not Found (HTTP 404)" >&2
     exit 1 ;;

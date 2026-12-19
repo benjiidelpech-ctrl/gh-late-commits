@@ -8,9 +8,8 @@ branch. Nobody is told.
 lists the branches that received commits after the merge and are not on the base branch, with a
 command to restart from them. It is read-only.
 
-How often this happens: rarely. A measurement over 24 public repositories (the 100 most recently
-updated merged pull requests of each) found few cases. Run it before concluding anything about
-your own repository, and expect most runs to print `NONE FOUND`.
+`NONE FOUND` is a normal result, not a failure. It covers only the merged pull requests the `scope`
+line says were checked, and the tool never claims more than it read.
 
 ## Install
 
@@ -26,9 +25,13 @@ Requires only the `gh` CLI, authenticated, with read access to the repository, a
 gh late-commits [-R owner/repo] [--limit N] [--json] [--version] [--help]
 ```
 
+- `-R owner/repo`, `--repo owner/repo`: the repository to examine. Without it, the repository of the
+  current directory is used (read with `gh repo view`), and the tool stops with exit 64 if there is
+  none.
 - `--limit N`: how many merged pull requests to examine, most recently updated first (default 100,
   at most 2000). The bound is always printed, for example `checked 100 of 4312 merged PRs`.
-- `--json`: one JSON object with the same information.
+- `--json`: one JSON object with the same information. A value that could not be read is `null`
+  (for example `checked`, `total_merged` and `rest_rate_limit_left` when the call failed), never `0`.
 
 ## Example
 
@@ -49,11 +52,21 @@ BRANCH fix/pricing-typo  (PR #214 https://github.com/example/shop/pull/214)
     16d509a714  Add test for rounding  [Ada Example, 2026-03-04T15:20:41Z]
   files         2 touched: src/price.js, test/price.test.js
   on base       2 of 2 touched file(s) have different content on main
+  verify        each late commit above must appear in the output of both commands (merged head...tip, then main...tip):
+    gh api 'repos/example/shop/compare/190d61baaad0f41d611345d39ce9af080c5006a1...7f262a98f7796e93637664fb3edf73955bcef198?per_page=100' --jq '.status, .ahead_by, (.commits[] | "\(.sha[0:10])  \(.commit.committer.date)  \(.commit.message | split("\n")[0])")'
+    gh api 'repos/example/shop/compare/main...7f262a98f7796e93637664fb3edf73955bcef198?per_page=100' --jq '.status, .ahead_by, (.commits[] | "\(.sha[0:10])  \(.commit.committer.date)  \(.commit.message | split("\n")[0])")'
   restart       git fetch origin main fix/pricing-typo && git switch -c <new> origin/main && git cherry-pick 07460df105 16d509a714
 
 note: dates are the committer date of each commit, not the time of the push.
 note: "on base" compares file content only. A change copied by hand and edited afterwards gives the same signal, so check before acting.
 ```
+
+Each reported branch has a `verify` line with two read-only `gh api` commands. Run them to check the
+finding yourself: each late commit must appear in the output of both (the commits after the merged
+head, and the commits of the tip that are not on the base branch). The first list can hold more
+commits than the report, for example rewritten copies of the pull request's own commits. In `--json`: `found[].verify`.
+
+A value that could not be read is printed as `not read`, never as a number.
 
 The first line is the verdict: `LATE COMMITS: N branches`, `NONE FOUND in the N merged PRs checked`
 or `UNREADABLE`. Dates are the committer date of each commit, not the time of the push: a commit
@@ -67,6 +80,9 @@ made earlier and pushed later shows its earlier date.
    merged pull requests share one branch, only the most recent is examined. Branches with an open
    pull request are counted and set aside, as is a head branch that is the default branch of its
    repository (the main branch of a fork).
+   Branches set aside for another reason are listed under `set aside (not reported)` with their pull
+   request number: up to 5 names per reason, then the number remaining (all of them in `--json`,
+   under `set_aside_named`).
 3. For each candidate, compares the merged head to the tip, and the base branch to the tip. A late
    commit is in both lists and is not a merge commit. None means nothing to report.
 4. For the files touched by the late commits, compares the content at the tip with the content on
@@ -94,6 +110,11 @@ content differs.
   longer, the branch is reported as not verified and the verdict is `UNREADABLE` (exit 2): it does
   not conclude on a truncated list. It also reads the files of at most 20 late commits, and refuses
   to conclude when a commit touches 300 files or more, or a file name contains a control character.
+- A pull request whose base branch no longer exists (typical of stacked pull requests) cannot be
+  compared with its base. The tool checks that the base branch is really gone (and not another
+  404), then does not examine that pull request: it is named under `set aside` and counted in the
+  verdict line (`NONE FOUND in the N merged PRs checked (K not examined: base branch deleted, see
+  below)`). It does not guess another base.
 - Commits that are only on a fork's branch are read through the fork; if the fork is private or
   deleted the branch is reported as not verified.
 
@@ -110,7 +131,8 @@ An API error never gives 0 or 1.
 
 ## Privacy
 
-No telemetry, no cache, no file written. The only network traffic is the GitHub API, through your
+No telemetry and no cache is kept. The tool creates a temporary directory for its working files and
+removes it when it exits. The only network traffic is the GitHub API, through your
 own `gh`, with read requests only. Text taken from the repository (titles, names) has control
 characters removed before printing.
 

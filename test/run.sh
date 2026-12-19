@@ -508,6 +508,145 @@ rate 4731 4000; run
 if [ "$OUT" = "$(cat test/example.out)" ]; then ok "the example output equals test/example.out"; else bad "example output changed (update test/example.out and the README)" "$(diff <(printf '%s\n' "$OUT") test/example.out)"; fi
 if [ -f README.md ] && python3 -c 'import sys; r=open("README.md").read(); e=open("test/example.out").read().rstrip("\n"); sys.exit(0 if e in r else 1)'; then ok "the README contains the tested example"; else bad "the README does not contain test/example.out"; fi
 
+# ============================================== 0.1.1: values that were not read ===
+t_json() { if printf '%s' "$OUT" | jq -e "$1" >/dev/null 2>&1; then ok "json: $2"; else bad "json lacks: $2" "$OUT"; fi; }
+# d2check LEFT: the fixtures are built; a value that was not read is never printed as a number.
+# LEFT is "null" when the rate limit itself could not be read, "number" otherwise.
+d2check() {
+  local save=("${ARGS[@]}")
+  run
+  t_rc 2; t_has "scope        merged pull requests not read (--limit 100)"
+  t_hasnt "checked 0 of 0"; t_hasnt "of 0 merged"; t_hasnt "checked not read"
+  if [ "$1" = null ]; then t_has "REST rate limit left: not read"; t_hasnt "left: 0"; else t_hasnt "left: not read"; t_hasnt "left: 0"; fi
+  ARGS=("${save[@]}" --json); run
+  t_rc 2; t_json '.total_merged == null and .checked == null' "total and checked are null"
+  if [ "$1" = null ]; then t_json '.api_calls.rest_rate_limit_left == null' "quota is null"; else t_json '(.api_calls.rest_rate_limit_left | type) == "number"' "quota is a number"; fi
+  ARGS=("${save[@]}")
+}
+new_case d2_bad_token
+scenario_basic; fxerr rate_limit "gh: Bad credentials (HTTP 401)"; d2check null
+new_case d2_rate_limit_unreadable
+scenario_basic; printf '{"resources":' >"$D/api/rate_limit.json"; d2check null
+new_case d2_quota_exhausted_before_first_read
+scenario_basic; rate 3 4000; d2check number; t_has "REST rate limit left: 3"
+new_case d2_repo_not_found
+printf 'gh: Could not resolve to a Repository with the name o/r. (HTTP 404)\n' >"$D/gql/prs.err"; d2check number
+new_case d2_network_down
+printf 'error connecting to api.github.com\n' >"$D/gql/prs.err"; d2check number
+new_case d2_unreadable_response
+printf '{"data":{"repository":{"pullRequests":{"totalCount":3,"nodes":[{"number":1,"url"' >"$D/gql/prs.raw.json"; d2check number
+new_case d2_graphql_errors
+printf '{"data":{"repository":null},"errors":[{"message":"Something went wrong"}]}\n' >"$D/gql/prs.raw.json"; d2check number
+new_case d2_graphql_quota
+printf 'gh: API rate limit exceeded (HTTP 403)\n' >"$D/gql/prs.err"; d2check number
+new_case d2_values_read_stay_numbers
+scenario_basic; fxerr "repos/o/r/compare/$(sha oid10)...$(sha tip10)" "gh: Server Error (HTTP 500)"; run
+t_rc 2; t_has "checked 1 of 1 merged PRs"; t_has "REST rate limit left: 3999"
+
+# ======================================== 0.1.1: a command to check each finding ===
+new_case verify_commands
+scenario_basic; run
+t_has "verify        "
+t_has "gh api 'repos/o/r/compare/$(sha oid10)...$(sha tip10)?per_page=100' --jq"
+t_has "gh api 'repos/o/r/compare/main...$(sha tip10)?per_page=100' --jq"
+vlines=$(printf '%s\n' "$OUT" | sed -n 's/^    \(gh api .*\)$/\1/p')
+if [ "$(printf '%s\n' "$vlines" | grep -c .)" = 2 ]; then ok "two verify commands are printed"; else bad "expected two verify commands" "$vlines"; fi
+while IFS= read -r vl; do
+  vout=$(PATH="$ROOT/test/bin:$PATH" FAKE_GH_DIR="$D" FAKE_GH_LOG="$D/log2" bash -c "$vl" 2>&1)
+  if printf '%s\n' "$vout" | grep -qF "$(sha L1 | cut -c1-10)" && printf '%s\n' "$vout" | grep -qF "Fix typo in docs"; then ok "the printed command shows the late commit: ${vl:0:40}..."; else bad "the printed command does not show the late commit" "$vout"; fi
+done <<<"$vlines"
+ARGS=(-R o/r --json); run
+t_json '(.found[0].verify | length) == 2 and (.found[0].verify | all(startswith("gh api ")))' "--json carries the two verify commands"
+new_case verify_hostile_base_name
+BASE='re l#1?x+y' node 95 feat/h oid95 tip95; mkprs
+cmpfx o/r "$(sha oid95)" "$(sha tip95)" ahead 1 "$(cm L1 2026-12-10T12:30:00Z 'late on odd base')"
+cmpfx o/r 're%20l%231%3Fx%2By' "$(sha tip95)" ahead 1 "$(cm L1 2026-12-10T12:30:00Z 'late on odd base')"
+commitfx o/r "$(sha L1)" a.txt; blobs o/r "$(sha tip95)" '{"a.txt":"n"}'; blobs o/r 'refs/heads/re l#1?x+y' '{"a.txt":"o"}'; run
+t_first "LATE COMMITS: 1 branch"; t_rc 1
+t_log_has "GET repos/o/r/compare/re%20l%231%3Fx%2By...$(sha tip95)"
+vlines=$(printf '%s\n' "$OUT" | sed -n 's/^    \(gh api .*\)$/\1/p')
+while IFS= read -r vl; do
+  if bash -n <(printf '%s\n' "$vl") 2>/dev/null; then ok "verify line is valid shell"; else bad "verify line is not valid shell" "$vl"; fi
+  vout=$(PATH="$ROOT/test/bin:$PATH" FAKE_GH_DIR="$D" FAKE_GH_LOG="$D/log2" bash -c "$vl" 2>&1)
+  if printf '%s\n' "$vout" | grep -qF "late on odd base"; then ok "verify command with an odd base name returns the late commit"; else bad "verify command with an odd base name failed" "$vout"; fi
+done <<<"$vlines"
+
+# ===================================== 0.1.1: a deleted base branch (stacked PR) ===
+new_case base_deleted_is_named
+BASE=stack/parent node 110 feat/s oid110 tip110; mkprs
+cmpfx o/r "$(sha oid110)" "$(sha tip110)" ahead 1 "$(cm L1 2026-12-10T12:30:00Z 'late')"
+fxerr repos/o/r/branches/stack/parent "gh: Branch not found (HTTP 404)"; run
+t_rc 0; t_first "NONE FOUND in the 1 merged PRs checked (1 not examined: base branch deleted, see below)"
+t_has "set aside (not reported)"; t_has "1 branch not examined because its base branch no longer exists: feat/s (PR #110, base stack/parent)"
+t_log_has "GET repos/o/r/branches/stack/parent"
+ARGS=(-R o/r --json); run
+t_json '.verdict == "NONE_FOUND" and .set_aside.base_deleted == 1 and .set_aside_named.base_deleted[0].branch == "feat/s" and .set_aside_named.base_deleted[0].pr == 110' "--json names the PR whose base is gone"
+new_case base_deleted_next_to_a_finding
+scenario_basic; BASE=stack/parent node 111 feat/t oid111 tip111; mkprs
+cmpfx o/r "$(sha oid111)" "$(sha tip111)" ahead 1 "$(cm L2 2026-12-10T12:30:00Z 'late 2')"
+fxerr repos/o/r/branches/stack/parent "gh: Branch not found (HTTP 404)"; run
+t_rc 1; t_first "LATE COMMITS: 1 branch"; t_has "BRANCH feat/x"; t_has "feat/t (PR #111, base stack/parent)"
+new_case base_404_but_base_exists
+scenario_basic; fx "repos/o/r/branches/main" '{"name":"main"}'
+fxerr "repos/o/r/compare/main...$(sha tip10)" "gh: Not Found (HTTP 404)"; run
+t_rc 2; t_first "UNREADABLE: 1 candidate(s) could not be checked"; t_has "HTTP 404"; t_hasnt "no longer exists"
+new_case base_branch_lookup_fails
+scenario_basic; fxerr "repos/o/r/compare/main...$(sha tip10)" "gh: Not Found (HTTP 404)"; fxerr repos/o/r/branches/main "gh: Server Error (HTTP 500)"; run
+t_rc 2; t_first "UNREADABLE: 1 candidate(s) could not be checked"; t_hasnt "no longer exists"
+
+# ================================================ 0.1.1: set aside branches are named ===
+new_case set_aside_named_already_on_base
+scenario_basic; blobs o/r refs/heads/main '{"src/a.txt":"blob-new"}'; run
+t_has "with commits not on base whose file content is already on base: feat/x (PR #10)"
+ARGS=(-R o/r --json); run
+t_json '.set_aside_named.already_on_base == [{"pr": 10, "branch": "feat/x"}]' "--json names the branch already on base"
+new_case set_aside_named_bounded
+for i in 1 2 3 4 5 6 7; do OPEN=1 node "$i" "wip/$i" "oid$i" "tip$i"; done; mkprs; run
+t_has "7 branches with an open pull request (new commits are expected there): wip/1 (PR #1), wip/2 (PR #2), wip/3 (PR #3), wip/4 (PR #4), wip/5 (PR #5) (+2 more)"
+t_hasnt "wip/6"
+ARGS=(-R o/r --json); run
+t_json '(.set_aside_named.open_pr | length) == 7' "--json lists every branch"
+new_case set_aside_named_default_branch
+HREPO=someone/fork CROSS=true DEFB=master BASE=master node 12345 master oidf tipf; mkprs; run
+t_has "(e.g. the main branch of a fork): master (PR #12345)"
+new_case set_aside_named_unrelated_and_rewritten
+node 34 reused/n oid34 tip34; node 35 fp/z oid35 tip35; mkprs
+fxerr "repos/o/r/compare/$(sha oid34)...$(sha tip34)" "gh: No common ancestor between $(sha oid34) and $(sha tip34). (HTTP 404)"
+cmpfx o/r "$(sha oid35)" "$(sha tip35)" behind 0; run
+t_has "now points to unrelated history (name reused): reused/n (PR #34)"; t_has "rewritten after the merge (force-push or reset): only rewritten copies of the PR commits, no new commit: fp/z (PR #35)"
+
+# ======================================= 0.1.1: tests for the three surviving mutants ===
+new_case encoded_hash_in_base_name
+BASE='rel#1' node 96 feat/r oid96 tip96; mkprs
+cmpfx o/r "$(sha oid96)" "$(sha tip96)" ahead 1 "$(cm L1 2026-12-10T12:30:00Z late)"
+cmpfx o/r 'rel%231' "$(sha tip96)" ahead 1 "$(cm L1 2026-12-10T12:30:00Z late)"
+commitfx o/r "$(sha L1)" a.txt; blobs o/r "$(sha tip96)" '{"a.txt":"n"}'; blobs o/r 'refs/heads/rel#1' '{"a.txt":"o"}'; run
+t_first "LATE COMMITS: 1 branch"; t_rc 1; t_log_has "GET repos/o/r/compare/rel%231...$(sha tip96)"; t_log_hasnt "compare/rel#1"
+new_case pr_with_100_commits_is_not_concluded
+node 90 pr/big oid90 tip90; mkprs
+cmpfx o/r "$(sha oid90)" "$(sha tip90)" diverged 1 "$(cm N1 2026-12-10T14:00:00Z 'brand new work')"
+cmpfx o/r main "$(sha tip90)" ahead 1 "$(cm N1 2026-12-10T14:00:00Z 'brand new work')"
+fx repos/o/r/pulls/90/commits "$(jq -nc '[range(0; 100) | {commit: {author: {date: "2026-12-09T09:00:00Z"}, message: "pr commit \(.)"}}]')"
+commitfx o/r "$(sha N1)" n.txt; blobs o/r "$(sha tip90)" '{"n.txt":"1"}'; blobs o/r refs/heads/main '{}'; run
+t_rc 2; t_first "UNREADABLE: 1 candidate(s) could not be checked"; t_has "the pull request has 100 or more commits: rewritten copies cannot be told from new commits"; t_hasnt "BRANCH"
+new_case pr_with_99_commits_is_concluded
+node 91 pr/mid oid91 tip91; mkprs
+cmpfx o/r "$(sha oid91)" "$(sha tip91)" diverged 1 "$(cm N1 2026-12-10T14:00:00Z 'brand new work')"
+cmpfx o/r main "$(sha tip91)" ahead 1 "$(cm N1 2026-12-10T14:00:00Z 'brand new work')"
+fx repos/o/r/pulls/91/commits "$(jq -nc '[range(0; 99) | {commit: {author: {date: "2026-12-09T09:00:00Z"}, message: "pr commit \(.)"}}]')"
+commitfx o/r "$(sha N1)" n.txt; blobs o/r "$(sha tip91)" '{"n.txt":"1"}'; blobs o/r refs/heads/main '{}'; run
+t_rc 1; t_first "LATE COMMITS: 1 branch"
+new_case http_429_is_a_quota_stop
+scenario_basic; node 11 other/b oid11 tip11; mkprs
+fxerr "repos/o/r/compare/$(sha oid10)...$(sha tip10)" "gh: Too Many Requests, rate limit (HTTP 429)"; run
+t_rc 2; t_has "rate limit: the request budget ran out"; t_has "PR #11 (other/b): not checked: the request budget ran out"; t_has "(HTTP quota:"; t_hasnt "(HTTP 429:"
+new_case http_429_without_rate_limit_text_is_an_error
+scenario_basic; fxerr "repos/o/r/compare/$(sha oid10)...$(sha tip10)" "gh: Too many requests (HTTP 429)"; run
+t_rc 2; t_has "HTTP 429"; t_hasnt "rate limit: the request budget ran out"
+
+new_case version
+OUT=$(env FAKE_GH_DIR="$D" "$TOOL" --version 2>&1); RC=$?; t_rc 0; t_first "gh-late-commits 0.1.1"
+
 # ======================================================= read-only on the whole run ===
 new_case readonly_everywhere
 scenario_basic; run; t_readonly

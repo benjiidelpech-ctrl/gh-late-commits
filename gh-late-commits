@@ -8,7 +8,7 @@
 set -Eeuo pipefail
 trap 'st=$?; echo "gh-late-commits: unexpected failure (exit $st) at line $LINENO: $BASH_COMMAND" >&2; exit 2' ERR
 
-VERSION="0.1.0"
+VERSION="0.1.1"
 NAME="gh-late-commits"
 RESERVE=5            # REST requests always left unspent on the rate limit
 MAX_LATE=20          # late commits per branch whose file lists are read
@@ -102,8 +102,10 @@ rname="${repo#*/}"
 # --------------------------------------------------------------- API helpers ---
 rest_calls=0
 gql_calls=0
-core_left=0
-gql_left=0
+core_left=""
+gql_left=""
+rl_read=0            # 1 once the rate limit was read: until then no quota figure is printed
+list_read=0          # 1 once a page of merged pull requests was read: until then no count is printed
 quota_stop=0
 LAST_ST=""
 LAST_ERR=""
@@ -161,10 +163,13 @@ shq() { printf '%s' "$1" | jq -Rr 'if test("^[A-Za-z0-9._/@+=,:-]+$") and (start
 # ----------------------------------------------------------------- finishing ---
 # finish: print the report from $tmp/results.jsonl and exit with the right code.
 finish() {
-  local rc
+  local rc total_j=null checked_j=null left_j=null
+  # A value that was not read is null, never a number.
+  if [ "$list_read" = 1 ]; then total_j=$total_merged; checked_j=$checked; fi
+  if [ "$rl_read" = 1 ]; then left_j=$core_left; fi
   jq -s --arg repo "$repo" --arg version "$VERSION" --argjson limit "$limit" \
-    --argjson total "${total_merged:-0}" --argjson checked "${checked:-0}" \
-    --argjson rest "$rest_calls" --argjson gql "$gql_calls" --argjson left "${core_left:-null}" \
+    --argjson total "$total_j" --argjson checked "$checked_j" \
+    --argjson rest "$rest_calls" --argjson gql "$gql_calls" --argjson left "$left_j" \
     --arg listing_error "$LISTING_ERROR" --argjson quota "$quota_stop" \
     --slurpfile sel "$tmp/selection.json" \
     --argjson json "$json" -f "$tmp/report.jq" "$tmp/results.jsonl" >"$tmp/report.json"
@@ -194,6 +199,7 @@ def dur($s):
        elif $a >= 60 then "\($a / 60 | floor)m\($a % 60)s"
        else "\($a)s" end);
 def branches($n): "\($n) branch" + (if $n == 1 then "" else "es" end);
+def lbl: "\(.branch) (PR #\(.pr))";
 def more($l; $max): if ($l | length) > $max then ($l[:$max] | join(", ")) + " (+\(($l | length) - $max) more)" else ($l | join(", ")) end;
 
 . as $res
@@ -201,11 +207,21 @@ def more($l; $max): if ($l | length) > $max then ($l[:$max] | join(", ")) + " (+
 | ([$res[] | select(.kind == "flagged")]) as $flagged
 | ([$res[] | select(.kind == "unverified")]) as $unver
 | (if $quota == 1 then 1 else 0 end) as $q
-| ([$res[] | select(.kind == "already_on_base")] | length) as $already
-| ([$res[] | select(.kind == "no_late")] | length) as $nolate
-| ([$res[] | select(.kind == "rewritten")] | length) as $rewritten
-| ([$res[] | select(.kind == "unrelated")] | length) as $unrelated
-| ([$res[] | select(.kind == "empty")] | length) as $empty
+| (def recs($k): [$res[] | select(.kind == $k) | {pr: .number, branch: .branch}]; {
+    already_on_base: recs("already_on_base"), no_new_commit_not_on_base: recs("no_late"),
+    empty_commits: recs("empty"), rewritten_only: recs("rewritten"),
+    unrelated_history: recs("unrelated"),
+    base_deleted: ([$res[] | select(.kind == "base_deleted") | {pr: .number, branch: .branch, base: .base}]),
+    open_pr: ($sel[0].named.open_pr // []), default_branch: ($sel[0].named.default_branch // [])
+  }) as $named
+| ($named.already_on_base | length) as $already
+| ($named.no_new_commit_not_on_base | length) as $nolate
+| ($named.rewritten_only | length) as $rewritten
+| ($named.unrelated_history | length) as $unrelated
+| ($named.empty_commits | length) as $empty
+| ($named.base_deleted | length) as $bdel
+| def nm($k): if ($named[$k] | length) > 0 then ": " + more($named[$k] | map(lbl); 5) else "" end;
+  .
 | (($listing_error != "") or ($unver | length) > 0 or $q == 1) as $incomplete
 | (if $incomplete then 2 elif ($flagged | length) > 0 then 1 else 0 end) as $rc
 | (if $incomplete then
@@ -214,7 +230,8 @@ def more($l; $max): if ($l | length) > $max then ($l[:$max] | join(", ")) + " (+
         else "\($unver | length) candidate(s) could not be checked" end)
      + (if ($flagged | length) > 0 then " (late commits already found on \(branches($flagged | length)); see below)" else "" end)
    elif ($flagged | length) > 0 then "LATE COMMITS: \(branches($flagged | length))"
-   else "NONE FOUND in the \($checked) merged PRs checked" end) as $verdict
+   else "NONE FOUND in the \($checked) merged PRs checked"
+        + (if $bdel > 0 then " (\($bdel) not examined: base branch deleted, see below)" else "" end) end) as $verdict
 | (
     ($flagged | map(
       . as $f
@@ -227,19 +244,22 @@ def more($l; $max): if ($l | length) > $max then ($l[:$max] | join(", ")) + " (+
       + "\n  files         \($f.files_total) touched: \(more($f.files; 8))"
       + "\n  on base       \($f.differing_total) of \($f.files_total) touched file(s) have different content on \($f.base)"
       + (if $f.rewritten then "\n  note          the branch was rewritten after the merge (it does not descend from the merged head: force-push, or rebuilt from the base after a squash merge)" else "" end)
+      + "\n  verify        each late commit above must appear in the output of both commands (merged head...tip, then \($f.base)...tip):"
+      + ($f.verify | map("\n    " + .) | join(""))
       + "\n  restart       \($f.restart)"
     ) | join(""))
   ) as $found_text
 | ([
     (if ($c.unchanged // 0) > 0 then "\($c.unchanged) merged PRs whose branch is deleted or still at the merged head" else empty end),
     (if ($c.superseded // 0) > 0 then "\($c.superseded) PRs whose branch also carries a more recent merged PR (only the latest is examined)" else empty end),
-    (if ($c.default_branch // 0) > 0 then "\($c.default_branch) PRs whose head branch is the default branch of its repository (e.g. the main branch of a fork)" else empty end),
-    (if ($c.open_pr // 0) > 0 then "\(branches($c.open_pr)) with an open pull request (new commits are expected there)" else empty end),
-    (if $already > 0 then "\(branches($already)) with commits not on base whose file content is already on base" else empty end),
-    (if $nolate > 0 then "\(branches($nolate)) moved after the merge with no commit that is both new and not on base (merge commits only, or already on base)" else empty end),
-    (if $empty > 0 then "\(branches($empty)) whose late commits touch no file" else empty end),
-    (if $rewritten > 0 then "\(branches($rewritten)) rewritten after the merge (force-push or reset): only rewritten copies of the PR commits, no new commit" else empty end),
-    (if $unrelated > 0 then "\(branches($unrelated)) whose name now points to unrelated history (name reused)" else empty end)
+    (if ($c.default_branch // 0) > 0 then "\($c.default_branch) PRs whose head branch is the default branch of its repository (e.g. the main branch of a fork)" + nm("default_branch") else empty end),
+    (if ($c.open_pr // 0) > 0 then "\(branches($c.open_pr)) with an open pull request (new commits are expected there)" + nm("open_pr") else empty end),
+    (if $already > 0 then "\(branches($already)) with commits not on base whose file content is already on base" + nm("already_on_base") else empty end),
+    (if $nolate > 0 then "\(branches($nolate)) moved after the merge with no commit that is both new and not on base (merge commits only, or already on base)" + nm("no_new_commit_not_on_base") else empty end),
+    (if $empty > 0 then "\(branches($empty)) whose late commits touch no file" + nm("empty_commits") else empty end),
+    (if $rewritten > 0 then "\(branches($rewritten)) rewritten after the merge (force-push or reset): only rewritten copies of the PR commits, no new commit" + nm("rewritten_only") else empty end),
+    (if $unrelated > 0 then "\(branches($unrelated)) whose name now points to unrelated history (name reused)" + nm("unrelated_history") else empty end),
+    (if $bdel > 0 then "\(branches($bdel)) not examined because its base branch no longer exists: " + more($named.base_deleted | map("\(.branch) (PR #\(.pr), base \(.base))"); 5) else empty end)
   ]) as $set_aside
 | ([
     (if $listing_error != "" then "listing: \($listing_error)" else empty end),
@@ -265,15 +285,18 @@ def more($l; $max): if ($l | length) > $max then ($l[:$max] | join(", ")) + " (+
       no_new_commit_not_on_base: $nolate,
       empty_commits: $empty,
       rewritten_only: $rewritten,
-      unrelated_history: $unrelated
+      unrelated_history: $unrelated,
+      base_deleted: $bdel
     },
+    set_aside_named: $named,
     not_verified: $notverified,
     date_note: "commit dates are the committer date of the commit, not the time of the push",
     text: (
       $verdict
       + "\nrepository   \($repo)"
-      + "\nscope        checked \($checked) of \($total) merged PRs, most recently updated first (--limit \($limit))"
-      + "\ncost         \($rest) REST + \($gql) GraphQL requests, REST rate limit left: \($left)"
+      + (if $checked == null then "\nscope        merged pull requests not read (--limit \($limit))"
+         else "\nscope        checked \($checked) of \($total) merged PRs, most recently updated first (--limit \($limit))" end)
+      + "\ncost         \($rest) REST + \($gql) GraphQL requests, REST rate limit left: \(if $left == null then "not read" else $left end)"
       + $found_text
       + (if ($set_aside | length) > 0 then "\n\nset aside (not reported)\n" + ($set_aside | map("  " + .) | join("\n")) else "" end)
       + (if ($notverified | length) > 0 then "\n\nnot verified\n" + ($notverified | map("  " + .) | join("\n")) else "" end)
@@ -290,12 +313,12 @@ if ! gh api rate_limit >"$tmp/rl.json" 2>"$errf"; then
   : >"$tmp/results.jsonl"
   unreadable "cannot read the rate limit ($(head -1 "$errf" | clean))"
 fi
-core_left=""; gql_left=""
 core_left=$(jq -r '.resources.core.remaining // empty' "$tmp/rl.json" 2>/dev/null || true)
 gql_left=$(jq -r '.resources.graphql.remaining // empty' "$tmp/rl.json" 2>/dev/null || true)
 case "$core_left$gql_left" in '' | *[!0-9]*) unreadable "unreadable rate limit response" ;; esac
 case "$core_left" in '' | *[!0-9]*) unreadable "unreadable rate limit response" ;; esac
 case "$gql_left" in '' | *[!0-9]*) unreadable "unreadable rate limit response" ;; esac
+rl_read=1
 if [ "$core_left" -le $((RESERVE + 4)) ] || [ "$gql_left" -le 2 ]; then
   reset=$(jq -r '[.resources.core.reset, .resources.graphql.reset] | max | todate' "$tmp/rl.json" 2>/dev/null || echo "unknown")
   quota_stop=1
@@ -327,6 +350,7 @@ while [ "$more" = true ] && [ "$checked" -lt "$limit" ]; do
     break
   fi
   total_merged=$(jq -r '.data.repository.pullRequests.totalCount' "$tmp/page.json")
+  list_read=1
   jq -c "$SAN"' .data.repository.pullRequests.nodes[] | walk(san)' "$tmp/page.json" >>"$tmp/prs.jsonl"
   got=$(jq -r '.data.repository.pullRequests.nodes | length' "$tmp/page.json")
   checked=$((checked + got))
@@ -353,6 +377,8 @@ def key: ((.headRepository.nameWithOwner // "?") + "|" + .headRefName);
             superseded: ($superseded | length),
             default_branch: ($defaults | length),
             open_pr: ($opens | length)},
+   named: {open_pr: ($opens | map({pr: .number, branch: .headRefName})),
+           default_branch: ($defaults | map({pr: .number, branch: .headRefName}))},
    candidates: ($cands | map({number, url, mergedAt, base: .baseRefName, branch: .headRefName,
                               oid: .headRefOid, tip: .headRef.target.oid,
                               head_repo: (.headRepository.nameWithOwner // null),
@@ -366,7 +392,7 @@ unver() { # unver REASON: the current candidate could not be checked
   jq -nc --arg n "$number" --arg b "$branch" --arg r "$1" '{kind:"unverified", number:($n|tonumber), branch:$b, reason:$r}' >>"$tmp/results.jsonl"
 }
 setaside() { # setaside KIND
-  jq -nc --arg k "$1" --arg n "$number" '{kind:$k, number:($n|tonumber)}' >>"$tmp/results.jsonl"
+  jq -nc --arg k "$1" --arg n "$number" --arg b "$branch" --arg base "${base:-}" '{kind:$k, number:($n|tonumber), branch:$b, base:$base}' >>"$tmp/results.jsonl"
 }
 
 # compare_fetch ENDPOINT OUTFILE: reads the commit list of a compare, up to MAX_COMPARE_PAGES
@@ -423,6 +449,14 @@ evaluate() {
 
   # 2. commits of the tip that are not on the base branch
   if ! compare_fetch "repos/$repo/compare/$ebase...$tip" "$tmp/cmp2.json"; then
+    # A 404 is either a base branch that no longer exists (a stacked pull request whose base was
+    # deleted) or something else. Read the branch to tell: only a missing base is set aside.
+    local st2="$LAST_ST" err2="$LAST_ERR"
+    if [ "$st2" = 404 ] && ! rest "repos/$repo/branches/$ebase" "$tmp/basebranch.json" &&
+      [ "$LAST_ST" = 404 ] && grep -qi 'branch not found' "$tmp/err"; then
+      setaside base_deleted; return
+    fi
+    LAST_ST="$st2"; LAST_ERR="$err2"
     unver "compare $base...$tip failed (HTTP $LAST_ST: $LAST_ERR)"; return
   fi
   if ! jq -e '(.status | type == "string") and (.commits | type == "array") and (.total_commits | type == "number") and (.commits | all(.[]; .sha | type == "string"))' "$tmp/cmp2.json" >/dev/null 2>&1; then
@@ -505,8 +539,15 @@ evaluate() {
   fi
   # origin/<base> must stay one shell word: quote the whole remote-tracking name.
   restart="$fetch && git switch -c <new> $(shq "origin/$base") && git cherry-pick $shas"
+  # Read-only commands that let anyone check the finding: the commits after the merged head, and
+  # the commits of the tip that are not on the base. A late commit is in both lists.
+  local jqv='.status, .ahead_by, (.commits[] | "\(.sha[0:10])  \(.commit.committer.date)  \(.commit.message | split("\n")[0])")'
+  local verify1 verify2
+  verify1="gh api $(shq "repos/$hrepo/compare/$oid...$tip?per_page=$PAGE") --jq $(shq "$jqv")"
+  verify2="gh api $(shq "repos/$repo/compare/$ebase...$tip?per_page=$PAGE") --jq $(shq "$jqv")"
   jq -c --arg n "$number" --arg url "$url" --arg merged "$mergedat" --arg base "$base" --arg branch "$branch" \
     --arg hrepo "$hrepo" --argjson rewritten "$rewritten" --arg restart "$restart" \
+    --arg verify1 "$verify1" --arg verify2 "$verify2" \
     --slurpfile files <(jq -Rs 'split("\n") | map(select(length > 0))' "$tmp/files.txt") \
     --slurpfile differ <(jq -Rs 'split("\n") | map(select(length > 0))' "$differ") \
     "$SAN"' . as $late
@@ -520,7 +561,7 @@ evaluate() {
                               date: .commit.committer.date})),
        files: ($files[0] | map(san)), files_total: ($files[0] | length),
        differing: ($differ[0] | map(san)), differing_total: ($differ[0] | length),
-       rewritten: $rewritten, restart: $restart}' "$tmp/late.json" >>"$tmp/results.jsonl"
+       rewritten: $rewritten, restart: $restart, verify: [$verify1, $verify2]}' "$tmp/late.json" >>"$tmp/results.jsonl"
 }
 
 # blob_compare HEAD_REPO TIP BASE_REPO BASE_REF OUTFILE: writes the paths of $tmp/files.txt
