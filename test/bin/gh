@@ -1,0 +1,95 @@
+#!/usr/bin/env bash
+# Offline stand-in for the gh CLI, used by test/run.sh only.
+# Serves fixtures from $FAKE_GH_DIR:
+#   api/<path with "/" replaced by "__">[.pN].json   REST bodies (query removed; pN = ?page=N)
+#   api/<same>[.pN].err                              makes the call fail with that message
+#   gql/prs.json                                     all merged PRs: the fake paginates (cursor "cK")
+#   gql/prs.raw.json                                 served as is (for broken or odd responses)
+#   gql/prs.err                                      makes the PR list fail
+#   gql/blobs__<owner>__<name>__<rev>.json           {"path": "oid" | null} for the blob queries
+#   gql/blobs.err                                    makes every blob query fail
+#   gql/blobs.raw.json                               served as is
+#   repo                                             what "gh repo view" answers
+# Every request is appended to $FAKE_GH_LOG ("GET path" or "GRAPHQL kind ..."); anything
+# that could write is refused and logged as "REFUSED ...".
+set -u
+d=${FAKE_GH_DIR:?FAKE_GH_DIR not set}
+log=${FAKE_GH_LOG:-/dev/null}
+case "${1:-}" in
+  repo)
+    if [ -f "$d/repo" ]; then cat "$d/repo"; exit 0; fi
+    echo "fake gh: no repository here" >&2; exit 1 ;;
+  api)
+    shift
+    if [ "${1:-}" = graphql ]; then
+      shift
+      query="" vars=()
+      while [ $# -gt 0 ]; do
+        case "$1" in
+          -f | -F) k=${2%%=*}; v=${2#*=}
+            if [ "$k" = query ]; then query=$v; else vars+=("$k"$'\t'"$v"); fi
+            shift ;;
+        esac
+        shift
+      done
+      var() { local l; for l in "${vars[@]:-}"; do [ "${l%%$'\t'*}" = "$1" ] && { printf '%s' "${l#*$'\t'}"; return; }; done; }
+      case "$query" in *mutation*) echo "REFUSED mutation" >>"$log"; echo "fake gh: mutation refused" >&2; exit 1 ;; esac
+      case "$query" in
+        *pullRequests\(*)
+          after=$(var after); first=$(var first)
+          echo "GRAPHQL prs first=$first after=$after" >>"$log"
+          if [ -f "$d/gql/prs.err" ]; then cat "$d/gql/prs.err" >&2; exit 1; fi
+          if [ -f "$d/gql/prs.raw.json" ]; then cat "$d/gql/prs.raw.json"; exit 0; fi
+          off=0; [ -n "$after" ] && off=${after#c}
+          jq --argjson off "$off" --argjson first "$first" '
+            .data.repository.pullRequests as $p
+            | ($p.nodes | length) as $n
+            | .data.repository.pullRequests.nodes = $p.nodes[$off:$off + $first]
+            | .data.repository.pullRequests.pageInfo = {hasNextPage: ($off + $first < $n), endCursor: "c\($off + $first)"}' \
+            "$d/gql/prs.json"
+          exit $? ;;
+        *object\(expression*)
+          o=$(var owner); n=$(var name); rev=$(var rev)
+          echo "GRAPHQL blobs $o/$n $rev" >>"$log"
+          if [ -f "$d/gql/blobs.err" ]; then cat "$d/gql/blobs.err" >&2; exit 1; fi
+          if [ -f "$d/gql/blobs.raw.json" ]; then cat "$d/gql/blobs.raw.json"; exit 0; fi
+          f="$d/gql/blobs__${o}__${n}__${rev//\//__}.json"
+          [ -f "$f" ] || f="$d/gql/blobs__${o}__${n}__${rev//\//__}.missing"
+          paths=()
+          i=0
+          while :; do
+            e=$(var "e$i"); [ -n "$e" ] || break
+            paths+=("${e#*:}"); i=$((i + 1))
+          done
+          m='{}'; [ -f "$f" ] && m=$(cat "$f")
+          printf '%s\n' "${paths[@]}" | jq -R . | jq -s --argjson m "$m" '
+            {data: {repository: (to_entries | map({key: "a\(.key)", value: (if $m[.value] then {__typename: "Blob", oid: $m[.value]} else null end)}) | from_entries)}}'
+          exit $? ;;
+        *) echo "fake gh: unsupported query" >&2; exit 1 ;;
+      esac
+    fi
+    for a in "$@"; do
+      case "$a" in
+        -X | --method | --method=* | -f | -F | --field | --raw-field | --input)
+          echo "REFUSED $*" >>"$log"; echo "fake gh: non-GET request refused: $*" >&2; exit 1 ;;
+      esac
+    done
+    full=${1#/}
+    echo "GET $full" >>"$log"
+    path=$full q=""
+    case "$full" in *\?*) q=${full#*\?}; path=${full%%\?*} ;; esac
+    page=1
+    for kv in ${q//&/ }; do
+      [ "${kv%%=*}" = page ] && page=${kv#page=}
+    done
+    base=${path//\//__}
+    for f in "$d/api/$base.p$page" "$d/api/$base"; do
+      if [ -f "$f.err" ]; then cat "$f.err" >&2; exit 1; fi
+      if [ -f "$f.json" ]; then cat "$f.json"; exit 0; fi
+    done
+    echo "gh: Not Found (HTTP 404)" >&2
+    exit 1 ;;
+  *)
+    echo "fake gh: unsupported: $*" >&2
+    exit 1 ;;
+esac

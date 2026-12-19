@@ -1,0 +1,17 @@
+LATE COMMITS: 1 branch
+repository   example/shop
+scope        checked 1 of 1800 merged PRs, most recently updated first (--limit 100)
+cost         4 REST + 3 GraphQL requests, REST rate limit left: 4727
+
+BRANCH fix/pricing-typo  (PR #214 https://github.com/example/shop/pull/214)
+  merged        2026-03-04T14:55:30Z into main
+  first late    2026-03-04T15:12:09Z, 16m39s after the merge
+  commits       2 late commits, not on main
+    07460df105  Fix rounding in price display  [Ada Example, 2026-03-04T15:12:09Z]
+    16d509a714  Add test for rounding  [Ada Example, 2026-03-04T15:20:41Z]
+  files         2 touched: src/price.js, test/price.test.js
+  on base       2 of 2 touched file(s) have different content on main
+  restart       git fetch origin main fix/pricing-typo && git switch -c <new> origin/main && git cherry-pick 07460df105 16d509a714
+
+note: dates are the committer date of each commit, not the time of the push.
+note: "on base" compares file content only. A change copied by hand and edited afterwards gives the same signal, so check before acting.

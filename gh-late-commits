@@ -1,0 +1,579 @@
+#!/usr/bin/env bash
+# gh late-commits: find commits pushed to the branch of a pull request AFTER the
+# pull request was merged. They are in no pull request and never reach the base branch.
+# Read-only: only GET requests and GraphQL queries are made.
+#
+# Exit codes: 0 none found, 1 found, 2 unreadable or incomplete (an API error never
+# gives 0 or 1), 64 invalid usage.
+set -Eeuo pipefail
+trap 'st=$?; echo "gh-late-commits: unexpected failure (exit $st) at line $LINENO: $BASH_COMMAND" >&2; exit 2' ERR
+
+VERSION="0.1.0"
+NAME="gh-late-commits"
+RESERVE=5            # REST requests always left unspent on the rate limit
+MAX_LATE=20          # late commits per branch whose file lists are read
+PAGE=100             # compare and commit lists are read 100 at a time
+BLOB_CHUNK=40        # file paths per GraphQL blob query
+
+usage() {
+  cat <<'EOF'
+Usage: gh late-commits [-R owner/repo] [--limit N] [--json] [--version] [--help]
+
+Looks at the most recently updated merged pull requests of a repository and finds the
+branches that received commits AFTER the merge: commits that are in no pull request and
+not on the base branch. Read-only.
+
+Options:
+  -R, --repo owner/repo   repository (default: current directory's repository)
+      --limit N           merged pull requests to examine, most recently updated
+                          first (default 100, at most 2000)
+      --json              machine-readable output
+  -h, --help              this help
+      --version           print version
+
+The first line is the verdict: LATE COMMITS, NONE FOUND or UNREADABLE.
+Commit dates are the committer date of the commit, not the time of the push.
+A branch whose commits are not on the base branch but whose files are identical to the
+base branch is not reported (it is counted as "already on base").
+
+Exit codes: 0 none found, 1 found, 2 unreadable or incomplete, 64 invalid usage.
+EOF
+}
+
+usage_err() {
+  echo "$NAME: $*" >&2
+  exit 64
+}
+
+repo=""
+limit=100
+json=0
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -h | --help) usage; exit 0 ;;
+    --version) echo "$NAME $VERSION"; exit 0 ;;
+    --json) json=1 ;;
+    -R | --repo)
+      [ $# -ge 2 ] || usage_err "$1 needs a value"
+      repo="$2"; shift ;;
+    --repo=*) repo="${1#--repo=}" ;;
+    --limit)
+      [ $# -ge 2 ] || usage_err "--limit needs a value"
+      limit="$2"; shift ;;
+    --limit=*) limit="${1#--limit=}" ;;
+    -*) usage_err "unknown option: $1 (see --help)" ;;
+    *) usage_err "unexpected argument: $1 (see --help)" ;;
+  esac
+  shift
+done
+
+case "$limit" in
+  '' | *[!0-9]*) usage_err "--limit must be a number between 1 and 2000, got: $limit" ;;
+esac
+if [ "${#limit}" -gt 4 ] || [ "$limit" -lt 1 ] || [ "$limit" -gt 2000 ]; then
+  usage_err "--limit must be a number between 1 and 2000, got: $limit"
+fi
+
+command -v jq >/dev/null 2>&1 || { echo "$NAME: jq is required" >&2; exit 2; }
+command -v gh >/dev/null 2>&1 || { echo "$NAME: gh is required" >&2; exit 2; }
+
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/late-commits.XXXXXX")
+trap 'rm -rf "$tmp"' EXIT
+
+# Text that comes from the repository (titles, names, paths, errors) is untrusted:
+# control characters, terminal escape sequences and bidirectional overrides become "?".
+SAN='def san: if type=="string" then gsub("[\u0001-\u001f\u007f-\u009f\u2028\u2029\u202a-\u202e\u2066-\u2069]"; "?") else . end;'
+clean() { jq -Rr "$SAN"' san' | head -c 300; }
+
+if [ -z "$repo" ]; then
+  errf="$tmp/err"
+  repo=$(gh repo view --json nameWithOwner --jq .nameWithOwner 2>"$errf") ||
+    usage_err "cannot determine the repository ($(head -1 "$errf" | clean)); use -R owner/repo"
+fi
+case "$repo" in
+  */*/* | */ | /* | *[!A-Za-z0-9._/-]*) usage_err "repository must be owner/repo, got: $(printf '%s' "$repo" | clean)" ;;
+  */*) ;;
+  *) usage_err "repository must be owner/repo, got: $repo" ;;
+esac
+owner="${repo%%/*}"
+rname="${repo#*/}"
+
+# --------------------------------------------------------------- API helpers ---
+rest_calls=0
+gql_calls=0
+core_left=0
+gql_left=0
+quota_stop=0
+LAST_ST=""
+LAST_ERR=""
+LISTING_ERROR=""
+
+# rest ENDPOINT OUTFILE: GET; sets LAST_ST (200, an HTTP status, "error" or "quota").
+rest() {
+  if [ "$quota_stop" = 1 ] || [ "$core_left" -le "$RESERVE" ]; then
+    quota_stop=1; LAST_ST=quota; LAST_ERR="rate limit nearly spent, request not made"; return 1
+  fi
+  core_left=$((core_left - 1))
+  rest_calls=$((rest_calls + 1))
+  if gh api "$1" >"$2" 2>"$tmp/err"; then LAST_ST=200; return 0; fi
+  LAST_ST=$(awk 'match($0, /HTTP [0-9]+/) { print substr($0, RSTART + 5, RLENGTH - 5); exit }' "$tmp/err")
+  LAST_ST=${LAST_ST:-error}
+  LAST_ERR=$(head -1 "$tmp/err" | clean)
+  case "$LAST_ST" in
+    403 | 429) if grep -qi 'rate limit' "$tmp/err" "$2" 2>/dev/null; then quota_stop=1; LAST_ST=quota; fi ;;
+  esac
+  return 1
+}
+
+# gql OUTFILE gh-args...: a GraphQL query; sets LAST_ST/LAST_ERR as rest does.
+gql() {
+  local out="$1"; shift
+  if [ "$quota_stop" = 1 ] || [ "$gql_left" -le 1 ]; then
+    quota_stop=1; LAST_ST=quota; LAST_ERR="GraphQL rate limit nearly spent, request not made"; return 1
+  fi
+  gql_left=$((gql_left - 1))
+  gql_calls=$((gql_calls + 1))
+  if gh api graphql "$@" >"$out" 2>"$tmp/err"; then
+    if jq -e 'type == "object" and (has("errors") | not) and (.data | type == "object")' "$out" >/dev/null 2>&1; then
+      LAST_ST=200; return 0
+    fi
+    LAST_ST=bad-response
+    LAST_ERR=$(jq -r '.errors[0].message // "unreadable response"' "$out" 2>/dev/null | clean || true)
+    [ -n "$LAST_ERR" ] || LAST_ERR="unreadable or truncated response"
+    if printf '%s' "$LAST_ERR" | grep -qi 'rate limit'; then quota_stop=1; LAST_ST=quota; fi
+    return 1
+  fi
+  LAST_ST=$(awk 'match($0, /HTTP [0-9]+/) { print substr($0, RSTART + 5, RLENGTH - 5); exit }' "$tmp/err")
+  LAST_ST=${LAST_ST:-error}
+  LAST_ERR=$(head -1 "$tmp/err" | clean)
+  if grep -qi 'rate limit' "$tmp/err" "$out" 2>/dev/null; then quota_stop=1; LAST_ST=quota; fi
+  return 1
+}
+
+# Path segment encoding for the few characters a branch name may carry and that would
+# change the meaning of a URL ("/" is kept).
+urlpath() { printf '%s' "$1" | jq -Rr 'gsub("%";"%25") | gsub("#";"%23") | gsub("\\?";"%3F") | gsub(" ";"%20") | gsub("\\+";"%2B")'; }
+
+# shq WORD: shell-quote a word only when it needs it (branch names may carry ; $ & ( ) ...).
+shq() { printf '%s' "$1" | jq -Rr 'if test("^[A-Za-z0-9._/@+=,:-]+$") and (startswith("-") | not) then . else @sh end'; }
+
+# ----------------------------------------------------------------- finishing ---
+# finish: print the report from $tmp/results.jsonl and exit with the right code.
+finish() {
+  local rc
+  jq -s --arg repo "$repo" --arg version "$VERSION" --argjson limit "$limit" \
+    --argjson total "${total_merged:-0}" --argjson checked "${checked:-0}" \
+    --argjson rest "$rest_calls" --argjson gql "$gql_calls" --argjson left "${core_left:-null}" \
+    --arg listing_error "$LISTING_ERROR" --argjson quota "$quota_stop" \
+    --slurpfile sel "$tmp/selection.json" \
+    --argjson json "$json" -f "$tmp/report.jq" "$tmp/results.jsonl" >"$tmp/report.json"
+  rc=$(jq -r '.exit_code' "$tmp/report.json")
+  if [ "$json" = 1 ]; then
+    jq '.' "$tmp/report.json"
+  else
+    jq -r '.text' "$tmp/report.json"
+  fi
+  exit "$rc"
+}
+
+unreadable() { # unreadable REASON: nothing could be examined
+  : >"$tmp/results.jsonl"
+  echo '{"counts":{}}' >"$tmp/selection.json"
+  LISTING_ERROR="$1"
+  finish
+}
+
+# ------------------------------------------------------------------- report ---
+cat >"$tmp/report.jq" <<'JQ'
+def dur($s):
+  ($s | if . < 0 then -. else . end) as $a
+  | (if $s < 0 then "-" else "" end)
+    + (if $a >= 86400 then "\($a / 86400 | floor)d\(($a % 86400) / 3600 | floor)h"
+       elif $a >= 3600 then "\($a / 3600 | floor)h\(($a % 3600) / 60 | floor)m\($a % 60)s"
+       elif $a >= 60 then "\($a / 60 | floor)m\($a % 60)s"
+       else "\($a)s" end);
+def branches($n): "\($n) branch" + (if $n == 1 then "" else "es" end);
+def more($l; $max): if ($l | length) > $max then ($l[:$max] | join(", ")) + " (+\(($l | length) - $max) more)" else ($l | join(", ")) end;
+
+. as $res
+| ($sel[0].counts // {}) as $c
+| ([$res[] | select(.kind == "flagged")]) as $flagged
+| ([$res[] | select(.kind == "unverified")]) as $unver
+| (if $quota == 1 then 1 else 0 end) as $q
+| ([$res[] | select(.kind == "already_on_base")] | length) as $already
+| ([$res[] | select(.kind == "no_late")] | length) as $nolate
+| ([$res[] | select(.kind == "rewritten")] | length) as $rewritten
+| ([$res[] | select(.kind == "unrelated")] | length) as $unrelated
+| ([$res[] | select(.kind == "empty")] | length) as $empty
+| (($listing_error != "") or ($unver | length) > 0 or $q == 1) as $incomplete
+| (if $incomplete then 2 elif ($flagged | length) > 0 then 1 else 0 end) as $rc
+| (if $incomplete then
+     "UNREADABLE: "
+     + (if $listing_error != "" then $listing_error
+        else "\($unver | length) candidate(s) could not be checked" end)
+     + (if ($flagged | length) > 0 then " (late commits already found on \(branches($flagged | length)); see below)" else "" end)
+   elif ($flagged | length) > 0 then "LATE COMMITS: \(branches($flagged | length))"
+   else "NONE FOUND in the \($checked) merged PRs checked" end) as $verdict
+| (
+    ($flagged | map(
+      . as $f
+      | "\n\nBRANCH \($f.branch)  (PR #\($f.number) \($f.url))"
+      + "\n  merged        \($f.merged_at) into \($f.base)"
+      + "\n  first late    \($f.first_late_at), \(if $f.delay_seconds < 0 then "\(dur(-$f.delay_seconds)) BEFORE the merge time (committed earlier, pushed after)" else "\(dur($f.delay_seconds)) after the merge" end)"
+      + "\n  commits       \($f.commits_total) late commit\(if $f.commits_total == 1 then "" else "s" end), not on \($f.base)"
+      + ($f.commits[:5] | map("\n    \(.sha[0:10])  \(.title)  [\(.author), \(.date)]") | join(""))
+      + (if $f.commits_total > 5 then "\n    +\($f.commits_total - 5) more" else "" end)
+      + "\n  files         \($f.files_total) touched: \(more($f.files; 8))"
+      + "\n  on base       \($f.differing_total) of \($f.files_total) touched file(s) have different content on \($f.base)"
+      + (if $f.rewritten then "\n  note          the branch was rewritten after the merge (it does not descend from the merged head: force-push, or rebuilt from the base after a squash merge)" else "" end)
+      + "\n  restart       \($f.restart)"
+    ) | join(""))
+  ) as $found_text
+| ([
+    (if ($c.unchanged // 0) > 0 then "\($c.unchanged) merged PRs whose branch is deleted or still at the merged head" else empty end),
+    (if ($c.superseded // 0) > 0 then "\($c.superseded) PRs whose branch also carries a more recent merged PR (only the latest is examined)" else empty end),
+    (if ($c.default_branch // 0) > 0 then "\($c.default_branch) PRs whose head branch is the default branch of its repository (e.g. the main branch of a fork)" else empty end),
+    (if ($c.open_pr // 0) > 0 then "\(branches($c.open_pr)) with an open pull request (new commits are expected there)" else empty end),
+    (if $already > 0 then "\(branches($already)) with commits not on base whose file content is already on base" else empty end),
+    (if $nolate > 0 then "\(branches($nolate)) moved after the merge with no commit that is both new and not on base (merge commits only, or already on base)" else empty end),
+    (if $empty > 0 then "\(branches($empty)) whose late commits touch no file" else empty end),
+    (if $rewritten > 0 then "\(branches($rewritten)) rewritten after the merge (force-push or reset): only rewritten copies of the PR commits, no new commit" else empty end),
+    (if $unrelated > 0 then "\(branches($unrelated)) whose name now points to unrelated history (name reused)" else empty end)
+  ]) as $set_aside
+| ([
+    (if $listing_error != "" then "listing: \($listing_error)" else empty end),
+    ($unver[] | "PR #\(.number) (\(.branch)): \(.reason)"),
+    (if $q == 1 then "rate limit: the request budget ran out, the remaining candidates were not checked" else empty end)
+  ]) as $notverified
+| {
+    verdict: ($verdict | split(":")[0] | split(" in ")[0] | ascii_upcase | gsub(" "; "_")),
+    exit_code: $rc,
+    repo: $repo,
+    version: $version,
+    limit: $limit,
+    checked: $checked,
+    total_merged: $total,
+    api_calls: {rest: $rest, graphql: $gql, rest_rate_limit_left: $left},
+    found: ($flagged | map(del(.kind))),
+    set_aside: {
+      branch_deleted_or_unchanged: ($c.unchanged // 0),
+      superseded_by_more_recent_pr: ($c.superseded // 0),
+      default_branch: ($c.default_branch // 0),
+      open_pr: ($c.open_pr // 0),
+      already_on_base: $already,
+      no_new_commit_not_on_base: $nolate,
+      empty_commits: $empty,
+      rewritten_only: $rewritten,
+      unrelated_history: $unrelated
+    },
+    not_verified: $notverified,
+    date_note: "commit dates are the committer date of the commit, not the time of the push",
+    text: (
+      $verdict
+      + "\nrepository   \($repo)"
+      + "\nscope        checked \($checked) of \($total) merged PRs, most recently updated first (--limit \($limit))"
+      + "\ncost         \($rest) REST + \($gql) GraphQL requests, REST rate limit left: \($left)"
+      + $found_text
+      + (if ($set_aside | length) > 0 then "\n\nset aside (not reported)\n" + ($set_aside | map("  " + .) | join("\n")) else "" end)
+      + (if ($notverified | length) > 0 then "\n\nnot verified\n" + ($notverified | map("  " + .) | join("\n")) else "" end)
+      + (if ($total == 0) and ($listing_error == "") then "\n\nnote: this repository has no merged pull request" else "" end)
+      + "\n\nnote: dates are the committer date of each commit, not the time of the push."
+      + (if ($flagged | length) > 0 then "\nnote: \"on base\" compares file content only. A change copied by hand and edited afterwards gives the same signal, so check before acting." else "" end)
+    )
+  }
+JQ
+
+# ------------------------------------------------------------------ the run ---
+errf="$tmp/err"
+if ! gh api rate_limit >"$tmp/rl.json" 2>"$errf"; then
+  : >"$tmp/results.jsonl"
+  unreadable "cannot read the rate limit ($(head -1 "$errf" | clean))"
+fi
+core_left=""; gql_left=""
+core_left=$(jq -r '.resources.core.remaining // empty' "$tmp/rl.json" 2>/dev/null || true)
+gql_left=$(jq -r '.resources.graphql.remaining // empty' "$tmp/rl.json" 2>/dev/null || true)
+case "$core_left$gql_left" in '' | *[!0-9]*) unreadable "unreadable rate limit response" ;; esac
+case "$core_left" in '' | *[!0-9]*) unreadable "unreadable rate limit response" ;; esac
+case "$gql_left" in '' | *[!0-9]*) unreadable "unreadable rate limit response" ;; esac
+if [ "$core_left" -le $((RESERVE + 4)) ] || [ "$gql_left" -le 2 ]; then
+  reset=$(jq -r '[.resources.core.reset, .resources.graphql.reset] | max | todate' "$tmp/rl.json" 2>/dev/null || echo "unknown")
+  quota_stop=1
+  unreadable "rate limit exhausted (REST left $core_left, GraphQL left $gql_left; resets $reset UTC)"
+fi
+
+GQL_PRS='query($owner:String!,$name:String!,$first:Int!,$after:String){repository(owner:$owner,name:$name){pullRequests(states:MERGED,first:$first,after:$after,orderBy:{field:UPDATED_AT,direction:DESC}){totalCount pageInfo{hasNextPage endCursor} nodes{number url mergedAt baseRefName headRefName headRefOid isCrossRepository headRepository{nameWithOwner defaultBranchRef{name}} headRef{target{oid} associatedPullRequests(states:OPEN,first:1){totalCount}}}}}}'
+
+: >"$tmp/prs.jsonl"
+: >"$tmp/results.jsonl"
+total_merged=0
+checked=0
+after=""
+more=true
+while [ "$more" = true ] && [ "$checked" -lt "$limit" ]; do
+  want=$((limit - checked)); [ "$want" -le 100 ] || want=100
+  args=(-f query="$GQL_PRS" -f owner="$owner" -f name="$rname" -F first="$want")
+  [ -z "$after" ] || args+=(-f after="$after")
+  if ! gql "$tmp/page.json" "${args[@]}"; then
+    LISTING_ERROR="cannot list merged pull requests of $repo ($LAST_ERR; status $LAST_ST)"
+    break
+  fi
+  if ! jq -e '.data.repository.pullRequests | (.nodes | type == "array") and (.totalCount | type == "number") and (.pageInfo.hasNextPage | type == "boolean")' "$tmp/page.json" >/dev/null 2>&1; then
+    LISTING_ERROR="cannot list merged pull requests of $repo (unexpected response: repository not found or truncated)"
+    break
+  fi
+  if ! jq -e '.data.repository.pullRequests.nodes | all(.[]; (.number | type == "number") and (.url | type == "string") and (.mergedAt | type == "string") and (.baseRefName | type == "string") and (.headRefName | type == "string") and (.headRefOid | type == "string"))' "$tmp/page.json" >/dev/null 2>&1; then
+    LISTING_ERROR="cannot list merged pull requests of $repo (a pull request in the response is incomplete)"
+    break
+  fi
+  total_merged=$(jq -r '.data.repository.pullRequests.totalCount' "$tmp/page.json")
+  jq -c "$SAN"' .data.repository.pullRequests.nodes[] | walk(san)' "$tmp/page.json" >>"$tmp/prs.jsonl"
+  got=$(jq -r '.data.repository.pullRequests.nodes | length' "$tmp/page.json")
+  checked=$((checked + got))
+  more=$(jq -r '.data.repository.pullRequests.pageInfo.hasNextPage' "$tmp/page.json")
+  after=$(jq -r '.data.repository.pullRequests.pageInfo.endCursor // ""' "$tmp/page.json")
+  if [ "$got" -eq 0 ]; then more=false; fi
+  if [ "$more" = true ] && [ -z "$after" ]; then LISTING_ERROR="pagination cursor missing"; break; fi
+done
+if [ "$checked" -gt "$limit" ]; then checked="$limit"; fi
+
+# Selection: which merged PRs are candidates, and what is set aside (counted).
+jq -s '
+def key: ((.headRepository.nameWithOwner // "?") + "|" + .headRefName);
+. as $all
+| ($all | group_by(key) | map(max_by([.mergedAt, .number]) | .number)) as $latest
+| ($all | map(select(.headRef != null and .headRef.target.oid != null and .headRef.target.oid != .headRefOid))) as $moved
+| ($moved | map(select(.number as $n | $latest | index($n) | not))) as $superseded
+| ($moved | map(select(.number as $n | $latest | index($n)))) as $tips
+| ($tips | map(select(.headRepository != null and .headRefName == .headRepository.defaultBranchRef.name))) as $defaults
+| ($tips | map(select(.headRepository == null or .headRefName != .headRepository.defaultBranchRef.name))) as $nondefault
+| ($nondefault | map(select(.headRef.associatedPullRequests.totalCount > 0))) as $opens
+| ($nondefault | map(select(.headRef.associatedPullRequests.totalCount == 0))) as $cands
+| {counts: {unchanged: (($all | length) - ($moved | length)),
+            superseded: ($superseded | length),
+            default_branch: ($defaults | length),
+            open_pr: ($opens | length)},
+   candidates: ($cands | map({number, url, mergedAt, base: .baseRefName, branch: .headRefName,
+                              oid: .headRefOid, tip: .headRef.target.oid,
+                              head_repo: (.headRepository.nameWithOwner // null),
+                              cross: (.isCrossRepository // false)}))}
+' "$tmp/prs.jsonl" >"$tmp/selection.json"
+
+# Branches that have an open PR are counted per branch, not per PR.
+jq -c '.candidates[]' "$tmp/selection.json" >"$tmp/cands.jsonl"
+
+unver() { # unver REASON: the current candidate could not be checked
+  jq -nc --arg n "$number" --arg b "$branch" --arg r "$1" '{kind:"unverified", number:($n|tonumber), branch:$b, reason:$r}' >>"$tmp/results.jsonl"
+}
+setaside() { # setaside KIND
+  jq -nc --arg k "$1" --arg n "$number" '{kind:$k, number:($n|tonumber)}' >>"$tmp/results.jsonl"
+}
+
+# compare_fetch ENDPOINT OUTFILE: reads the commit list of a compare, up to MAX_COMPARE_PAGES
+# pages of 100; the caller still checks total_commits against what came back.
+MAX_COMPARE_PAGES=5
+compare_fetch() {
+  local page=1 total got
+  rest "$1?per_page=$PAGE&page=1" "$2" || return 1
+  while :; do
+    total=$(jq -r '.total_commits // empty' "$2" 2>/dev/null || true)
+    got=$(jq -r '.commits | length' "$2" 2>/dev/null || true)
+    case "$total$got" in '' | *[!0-9]*) return 0 ;; esac
+    if [ "$got" -ge "$total" ] || [ "$page" -ge "$MAX_COMPARE_PAGES" ]; then return 0; fi
+    page=$((page + 1))
+    rest "$1?per_page=$PAGE&page=$page" "$tmp/cmp.page.json" || return 1
+    if ! jq -e '.commits | type == "array" and length > 0' "$tmp/cmp.page.json" >/dev/null 2>&1; then return 0; fi
+    jq -c --slurpfile n "$tmp/cmp.page.json" '.commits += $n[0].commits' "$2" >"$tmp/cmp.merged.json"
+    mv "$tmp/cmp.merged.json" "$2"
+  done
+}
+
+evaluate() {
+  local c="$1" url mergedat base oid tip hrepo cross late_n b64 sha st
+  number=$(jq -r '.number' <<<"$c")
+  url=$(jq -r '.url' <<<"$c")
+  mergedat=$(jq -r '.mergedAt' <<<"$c")
+  base=$(jq -r '.base' <<<"$c")
+  branch=$(jq -r '.branch' <<<"$c")
+  oid=$(jq -r '.oid' <<<"$c")
+  tip=$(jq -r '.tip' <<<"$c")
+  hrepo=$(jq -r '.head_repo // empty' <<<"$c")
+  cross=$(jq -r '.cross' <<<"$c")
+  [ -n "$hrepo" ] || hrepo="$repo"
+  local ebase; ebase=$(urlpath "$base")
+
+  # 1. commits on the branch tip that are not in the merged head
+  if ! compare_fetch "repos/$hrepo/compare/$oid...$tip" "$tmp/cmp1.json"; then
+    if [ "$LAST_ST" = 404 ] && grep -qi 'no common ancestor' "$tmp/err"; then setaside unrelated; return; fi
+    unver "compare $oid...$tip failed (HTTP $LAST_ST: $LAST_ERR)"; return
+  fi
+  if ! jq -e '(.status | type == "string") and (.commits | type == "array") and (.total_commits | type == "number") and (.commits | all(.[]; (.sha | type == "string") and (.parents | type == "array")))' "$tmp/cmp1.json" >/dev/null 2>&1; then
+    unver "compare $oid...$tip returned an unreadable or truncated response"; return
+  fi
+  local status; status=$(jq -r '.status' "$tmp/cmp1.json")
+  case "$status" in
+    identical) setaside no_late; return ;;
+    behind) setaside rewritten; return ;;
+    ahead | diverged) ;;
+    *) unver "compare $oid...$tip has unexpected status $(printf '%s' "$status" | clean)"; return ;;
+  esac
+  if [ "$(jq -r '.total_commits > (.commits | length)' "$tmp/cmp1.json")" = true ]; then
+    unver "the API lists only $(jq -r '.commits | length' "$tmp/cmp1.json") of $(jq -r '.total_commits' "$tmp/cmp1.json") commits after the merged head (read up to $MAX_COMPARE_PAGES pages): not concluded"; return
+  fi
+
+  # 2. commits of the tip that are not on the base branch
+  if ! compare_fetch "repos/$repo/compare/$ebase...$tip" "$tmp/cmp2.json"; then
+    unver "compare $base...$tip failed (HTTP $LAST_ST: $LAST_ERR)"; return
+  fi
+  if ! jq -e '(.status | type == "string") and (.commits | type == "array") and (.total_commits | type == "number") and (.commits | all(.[]; .sha | type == "string"))' "$tmp/cmp2.json" >/dev/null 2>&1; then
+    unver "compare $base...$tip returned an unreadable or truncated response"; return
+  fi
+  if [ "$(jq -r '.total_commits > (.commits | length)' "$tmp/cmp2.json")" = true ]; then
+    unver "the API lists only $(jq -r '.commits | length' "$tmp/cmp2.json") of $(jq -r '.total_commits' "$tmp/cmp2.json") commits of the branch that are not on $base (read up to $MAX_COMPARE_PAGES pages): not concluded"; return
+  fi
+
+  # 3. late commits: in both lists, merge commits left out
+  jq -c --slurpfile b "$tmp/cmp2.json" '
+    [.commits[] | select((.parents | length) < 2) | select(.sha as $s | ($b[0].commits | map(.sha) | index($s)))]' \
+    "$tmp/cmp1.json" >"$tmp/late.json"
+  local rewritten=false
+  if [ "$(jq 'length' "$tmp/late.json")" -gt 0 ] && [ "$status" = diverged ]; then
+    # The branch no longer descends from the merged head. Rewritten copies of the PR's own
+    # commits (same author date and message) are not new work: leave them out.
+    if ! rest "repos/$repo/pulls/$number/commits?per_page=$PAGE" "$tmp/prc.json"; then
+      unver "cannot read the commits of the pull request to tell rewritten copies from new commits (HTTP $LAST_ST: $LAST_ERR)"; return
+    fi
+    if ! jq -e 'type == "array" and all(.[]; (.commit.author.date | type == "string") and (.commit.message | type == "string"))' "$tmp/prc.json" >/dev/null 2>&1; then
+      unver "the commits of the pull request were unreadable or truncated"; return
+    fi
+    if [ "$(jq 'length' "$tmp/prc.json")" -ge "$PAGE" ]; then
+      unver "the pull request has $PAGE or more commits: rewritten copies cannot be told from new commits"; return
+    fi
+    jq -c --slurpfile p "$tmp/prc.json" '
+      ($p[0] | map([.commit.author.date, .commit.message])) as $own
+      | map(select([.commit.author.date, .commit.message] as $k | ($own | index([$k]) | not)))' \
+      "$tmp/late.json" >"$tmp/late2.json"
+    if [ "$(jq 'length' "$tmp/late2.json")" -eq 0 ]; then setaside rewritten; return; fi
+    mv "$tmp/late2.json" "$tmp/late.json"
+    rewritten=true
+  fi
+  late_n=$(jq 'length' "$tmp/late.json")
+  if [ "$late_n" -eq 0 ]; then setaside no_late; return; fi
+  if [ "$late_n" -gt "$MAX_LATE" ]; then
+    unver "$late_n late commits: more than the $MAX_LATE whose files are read, not concluded"; return
+  fi
+
+  # 4. files touched by each late commit
+  : >"$tmp/files.jsonl"
+  local i
+  for ((i = 0; i < late_n; i++)); do
+    sha=$(jq -r ".[$i].sha" "$tmp/late.json")
+    if ! rest "repos/$hrepo/commits/$sha" "$tmp/commit.json"; then
+      unver "commit $sha could not be read (HTTP $LAST_ST: $LAST_ERR)"; return
+    fi
+    if ! jq -e '(.files | type == "array") and (.files | all(.[]; .filename | type == "string"))' "$tmp/commit.json" >/dev/null 2>&1; then
+      unver "commit $sha returned an unreadable or truncated file list"; return
+    fi
+    if [ "$(jq '.files | length' "$tmp/commit.json")" -ge 300 ]; then
+      unver "commit $sha touches 300 files or more: the API file list is cut, not concluded"; return
+    fi
+    if ! jq -e '[.files[] | .filename, (.previous_filename // empty)] | all(.[]; test("[\u0001-\u001f\u007f]") | not)' "$tmp/commit.json" >/dev/null 2>&1; then
+      unver "commit $sha touches a file whose name has a control character: not concluded"; return
+    fi
+    jq -r '.files[] | .filename, (.previous_filename // empty)' "$tmp/commit.json" >>"$tmp/files.jsonl"
+  done
+  sort -u "$tmp/files.jsonl" >"$tmp/files.txt"
+  if [ ! -s "$tmp/files.txt" ]; then setaside empty; return; fi
+
+  # 5. blob ids of those files at the tip and on the base branch
+  local differ="$tmp/differ.txt"; : >"$differ"
+  if ! blob_compare "$hrepo" "$tip" "$repo" "refs/heads/$base" "$differ"; then
+    unver "file contents could not be compared ($LAST_ERR; status $LAST_ST)"; return
+  fi
+  if [ ! -s "$differ" ]; then setaside already_on_base; return; fi
+
+  # 6. flagged
+  local shas restart fetch
+  shas=$(jq -r 'map(.sha[0:10]) | join(" ")' "$tmp/late.json")
+  local qbase qbranch
+  qbase=$(shq "$base")
+  qbranch=$(shq "$branch")
+  if [ "$hrepo" = "$repo" ]; then
+    fetch="git fetch origin $qbase $qbranch"
+  else
+    fetch="git fetch origin $qbase && git fetch $(shq "https://github.com/$hrepo.git") $qbranch"
+  fi
+  # origin/<base> must stay one shell word: quote the whole remote-tracking name.
+  restart="$fetch && git switch -c <new> $(shq "origin/$base") && git cherry-pick $shas"
+  jq -c --arg n "$number" --arg url "$url" --arg merged "$mergedat" --arg base "$base" --arg branch "$branch" \
+    --arg hrepo "$hrepo" --argjson rewritten "$rewritten" --arg restart "$restart" \
+    --slurpfile files <(jq -Rs 'split("\n") | map(select(length > 0))' "$tmp/files.txt") \
+    --slurpfile differ <(jq -Rs 'split("\n") | map(select(length > 0))' "$differ") \
+    "$SAN"' . as $late
+    | ($late | map(.commit.committer.date) | sort | first) as $first
+    | {kind: "flagged", number: ($n | tonumber), url: $url, branch: ($branch | san), head_repo: $hrepo,
+       base: ($base | san), merged_at: $merged, first_late_at: $first,
+       delay_seconds: (($first | fromdateiso8601) - ($merged | fromdateiso8601)),
+       commits_total: ($late | length),
+       commits: ($late | map({sha: .sha, title: ((.commit.message | split("\n")[0]) | san | .[0:120]),
+                              author: ((.commit.author.name // "unknown") | san | .[0:60]),
+                              date: .commit.committer.date})),
+       files: ($files[0] | map(san)), files_total: ($files[0] | length),
+       differing: ($differ[0] | map(san)), differing_total: ($differ[0] | length),
+       rewritten: $rewritten, restart: $restart}' "$tmp/late.json" >>"$tmp/results.jsonl"
+}
+
+# blob_compare HEAD_REPO TIP BASE_REPO BASE_REF OUTFILE: writes the paths of $tmp/files.txt
+# whose object differs between TIP (in HEAD_REPO) and BASE_REF (in BASE_REPO).
+blob_compare() {
+  local hrepo="$1" tip="$2" brepo="$3" bref="$4" out="$5" side rev r chunk
+  : >"$tmp/oid-tip.tsv"; : >"$tmp/oid-base.tsv"
+  split -l "$BLOB_CHUNK" "$tmp/files.txt" "$tmp/chunk."
+  for chunk in "$tmp"/chunk.*; do
+    for side in tip base; do
+      if [ "$side" = tip ]; then r="$hrepo"; rev="$tip"; else r="$brepo"; rev="$bref"; fi
+      blob_query "$r" "$rev" "$chunk" "$tmp/oid-$side.tsv" || { rm -f "$tmp"/chunk.*; return 1; }
+    done
+  done
+  rm -f "$tmp"/chunk.*
+  # a path is "different" when its object id (or absence) differs
+  jq -Rn --rawfile t "$tmp/oid-tip.tsv" --rawfile b "$tmp/oid-base.tsv" '
+    def m($s): $s | split("\n") | map(select(length > 0) | split("\t")) | map({key: .[0], value: (.[1] // "")}) | from_entries;
+    (m($t)) as $tt | (m($b)) as $bb
+    | $tt | keys[] | select($tt[.] != $bb[.])' -r >"$out"
+}
+
+# blob_query REPO REV PATHFILE APPENDFILE: appends "path<TAB>oid" ("" when absent) per path.
+blob_query() {
+  local r="$1" rev="$2" pf="$3" outf="$4" o nm i=0 decl="" fields="" path
+  o="${r%%/*}"; nm="${r#*/}"
+  local args=(-f owner="$o" -f name="$nm" -f rev="$rev")
+  while IFS= read -r path; do
+    decl="$decl,\$e$i:String!"
+    fields="$fields a$i:object(expression:\$e$i){__typename ... on GitObject{oid}}"
+    args+=(-f "e$i=$rev:$path")
+    i=$((i + 1))
+  done <"$pf"
+  local q="query(\$owner:String!,\$name:String!${decl}){repository(owner:\$owner,name:\$name){${fields}}}"
+  gql "$tmp/blobs.json" -f query="$q" "${args[@]}" || return 1
+  if ! jq -e --argjson n "$i" '.data.repository as $r | ($r | type == "object") and ([range(0; $n)] | all(.[]; . as $i | $r | has("a\($i)")))' "$tmp/blobs.json" >/dev/null 2>&1; then
+    LAST_ST=bad-response; LAST_ERR="unreadable or truncated response (repository not readable?)"; return 1
+  fi
+  i=0
+  while IFS= read -r path; do
+    jq -r --arg p "$path" --arg k "a$i" '[$p, (.data.repository[$k].oid // "")] | @tsv' "$tmp/blobs.json" >>"$outf"
+    i=$((i + 1))
+  done <"$pf"
+}
+
+while IFS= read -r cand; do
+  [ -n "$cand" ] || continue
+  if [ "$quota_stop" = 1 ]; then
+    number=$(jq -r '.number' <<<"$cand"); branch=$(jq -r '.branch' <<<"$cand")
+    unver "not checked: the request budget ran out"
+    continue
+  fi
+  evaluate "$cand"
+done <"$tmp/cands.jsonl"
+
+finish
